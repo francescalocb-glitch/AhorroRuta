@@ -12,10 +12,19 @@ import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.serialization.json.Json
 
+/** Fuente de gasolineras cercanas a un punto. Es una interfaz para poder simularla en tests. */
+interface NearbyStationsSource {
+    suspend fun fetchNearbyStations(
+        latitude: Double,
+        longitude: Double,
+        fuelSlug: String = "gasoline_95"
+    ): NearbyStationsResponseDto
+}
+
 class GasolineApiClient(
     private val httpClient: HttpClient = createDefaultHttpClient(),
     private val baseUrl: String = "https://api.preciosgasolina.es/v1"
-) {
+) : NearbyStationsSource {
     companion object {
         fun createDefaultHttpClient(): HttpClient {
             return HttpClient {
@@ -30,10 +39,10 @@ class GasolineApiClient(
         }
     }
 
-    suspend fun fetchNearbyStations(
+    override suspend fun fetchNearbyStations(
         latitude: Double,
         longitude: Double,
-        fuelSlug: String = "gasoline_95"
+        fuelSlug: String
     ): NearbyStationsResponseDto {
         val response: HttpResponse = httpClient.get("$baseUrl/stations/nearby") {
             parameter("lat", latitude)

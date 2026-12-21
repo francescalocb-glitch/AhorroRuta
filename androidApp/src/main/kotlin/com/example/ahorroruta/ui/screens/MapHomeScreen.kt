@@ -58,8 +58,6 @@ import com.ahorroruta.geocoding.CityGeocodingService
 import com.ahorroruta.model.CityLocation
 import com.ahorroruta.model.StationScore
 import com.ahorroruta.model.Vehicle
-import com.ahorroruta.scoring.RoutePolylineEvaluator
-import com.ahorroruta.scoring.ScoreEngine
 import com.ahorroruta.util.formatPrice
 import com.example.ahorroruta.places.PlacePredictionItem
 import com.example.ahorroruta.places.PlacesAutocompleteManager
@@ -79,6 +77,7 @@ fun MapHomeScreen(
     mapsApiKey: String = "",
     activeDestinationName: String? = null,
     activeDestinationLatLng: LatLng? = null,
+    baseRoutePoints: List<LatLng> = emptyList(),
     onConfirmAutonomy: (Double) -> Unit,
     onSelectDestinationRoute: (String, LatLng?) -> Unit
 ) {
@@ -90,7 +89,6 @@ fun MapHomeScreen(
     val placesManager = remember(mapsApiKey) { PlacesAutocompleteManager(context, mapsApiKey) }
     val routesApiClient = remember { RoutesApiClient() }
     val geocodingService = remember { CityGeocodingService() }
-    val scoreEngine = remember { ScoreEngine() }
 
     var hasLocationPermission by remember { mutableStateOf(false) }
     var destinationInput by remember(activeDestinationName) { mutableStateOf(activeDestinationName ?: "") }
@@ -159,9 +157,19 @@ fun MapHomeScreen(
     }
 
     // Compute driving route with Routes API when destination or selected stop changes
-    LaunchedEffect(userCurrentLat, userCurrentLng, destinationLatLng, selectedStopStation, mapsApiKey) {
+    LaunchedEffect(userCurrentLat, userCurrentLng, destinationLatLng, selectedStopStation, mapsApiKey, baseRoutePoints) {
         val dest = destinationLatLng
         val stop = selectedStopStation
+        if (dest != null && stop == null) {
+            // Sin parada intermedia se reutiliza la ruta que ya pidió MainAppScreen (evita una
+            // segunda consulta de pago a Routes API); si aún no hay ruta real, línea recta.
+            decodedRoutePoints = if (baseRoutePoints.size >= 2) {
+                baseRoutePoints
+            } else {
+                listOf(LatLng(userCurrentLat, userCurrentLng), dest)
+            }
+            return@LaunchedEffect
+        }
         if (dest != null) {
             val targetLat = stop?.station?.latitude ?: dest.latitude
             val targetLng = stop?.station?.longitude ?: dest.longitude
@@ -202,39 +210,8 @@ fun MapHomeScreen(
         }
     }
 
-    // Select cheapest gas stations per 20 km segment + cheapest for each preferred brand
-    val sampleCandidates = remember(scores) {
-        scores.mapIndexed { idx, s ->
-            ScoreEngine.Candidate(
-                station = s.station,
-                leg = s.leg,
-                detourKm = s.detourKm,
-                distanceAlongRouteKm = idx * 12.0
-            )
-        }
-    }
-
-    // Dynamic Station Evaluation for Map (Route vs Nearby gasolineras_cercanas)
-    val displayStations = remember(scores, sampleCandidates, vehicle, destinationLatLng, userCurrentLat, userCurrentLng, nearbyRadiusKm) {
-        if (destinationLatLng != null) {
-            scoreEngine.selectCheapestPerSegmentWithPreferredBrands(scores, sampleCandidates, vehicle, segmentSizeKm = 20.0)
-        } else {
-            // When NO destination is set: Filter all stations whose TRUE Haversine distance from current position is <= nearbyRadiusKm
-            // and sort strictly by effective price ASC
-            scores.mapNotNull { scoreItem ->
-                val realDist = RoutePolylineEvaluator.haversineDistanceKm(
-                    userCurrentLat, userCurrentLng,
-                    scoreItem.station.latitude, scoreItem.station.longitude
-                )
-                val roundedDist = (realDist * 10.0).toInt() / 10.0
-                if (roundedDist <= nearbyRadiusKm) {
-                    scoreItem.copy(detourKm = roundedDist)
-                } else {
-                    null
-                }
-            }.sortedBy { it.effectivePrice }
-        }
-    }
+    // Single source of truth for display stations passed from MainAppScreen
+    val displayStations = scores
 
     Box(modifier = Modifier.fillMaxSize()) {
         // Main Google Maps Component

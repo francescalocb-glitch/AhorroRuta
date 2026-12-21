@@ -90,6 +90,40 @@ class ScoreEngineTest {
     }
 
     @Test
+    fun testAutonomyStatusDoesNotDoubleCountDistanceDriven() {
+        val vehicle = Vehicle(fuel = FuelType.GASOLINE_95, maxRangeKm = 500.0, reserveKm = 50.0)
+
+        fun station(id: String) =
+            GasStation(id, "S$id", "Repsol", "repsol", "Addr", 0.0, 0.0, mapOf(FuelType.GASOLINE_95 to 1.50))
+
+        // Ya se han recorrido 100 km: quedan 400 km de autonomía y la reserva son 50 km.
+        // distanceAlongRouteKm se mide desde la posición actual.
+        val candidates = listOf(
+            ScoreEngine.Candidate(station("1"), StationLeg.EN_ROUTE, detourKm = 0.1, distanceAlongRouteKm = 300.0), // 300,1 <= 350
+            ScoreEngine.Candidate(station("2"), StationLeg.EN_ROUTE, detourKm = 0.1, distanceAlongRouteKm = 360.0), // 360,1: entre 350 y 400
+            ScoreEngine.Candidate(station("3"), StationLeg.EN_ROUTE, detourKm = 0.1, distanceAlongRouteKm = 401.0)  // 401,1 > 400
+        )
+
+        val results = scoreEngine.calculateScores(candidates, vehicle, initialRangeKm = 500.0, distanceDrivenKm = 100.0)
+
+        val map = results.associate { it.station.id to it.autonomyStatus }
+        assertEquals(AutonomyStatus.REACHABLE, map["1"])
+        assertEquals(AutonomyStatus.RESERVE_LIMIT, map["2"])
+        assertEquals(AutonomyStatus.OUT_OF_RANGE, map["3"])
+    }
+
+    @Test
+    fun testAutonomyStatusWhenRangeAlreadyExhausted() {
+        val vehicle = Vehicle(fuel = FuelType.GASOLINE_95, maxRangeKm = 500.0, reserveKm = 50.0)
+        val s = GasStation("1", "S1", "Repsol", "repsol", "Addr", 0.0, 0.0, mapOf(FuelType.GASOLINE_95 to 1.50))
+        val candidates = listOf(ScoreEngine.Candidate(s, StationLeg.EN_ROUTE, detourKm = 0.5, distanceAlongRouteKm = 5.0))
+
+        val results = scoreEngine.calculateScores(candidates, vehicle, initialRangeKm = 500.0, distanceDrivenKm = 600.0)
+
+        assertEquals(AutonomyStatus.OUT_OF_RANGE, results.single().autonomyStatus)
+    }
+
+    @Test
     fun testSelectTop2CheapestPerSegment() {
         val vehicle = Vehicle(
             fuel = FuelType.GASOLINE_95,
