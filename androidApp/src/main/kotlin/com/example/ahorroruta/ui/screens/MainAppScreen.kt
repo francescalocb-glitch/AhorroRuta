@@ -23,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import com.ahorroruta.api.ApiMetaDto
 import com.ahorroruta.api.GasolineRepository
+import com.ahorroruta.api.RoutesApiClient
 import com.ahorroruta.autonomy.TripAlertStateMachine
 import com.ahorroruta.model.CityLocation
 import com.ahorroruta.model.FuelType
@@ -32,6 +33,8 @@ import com.ahorroruta.scoring.ScoreEngine
 import com.example.ahorroruta.storage.LocalFileStorage
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.maps.model.LatLng
+import com.google.maps.android.PolyUtil
+import kotlin.coroutines.cancellation.CancellationException
 
 @SuppressLint("MissingPermission")
 @Composable
@@ -134,46 +137,97 @@ fun MainAppScreen(
         }
     }
 
-    // Live REST API fetch: /v1/stations/nearby with correct API parameter names (lat, lng, fuel)
-    LaunchedEffect(currentDeviceLocation, activeDestinationLatLng, nearbyRadiusKm, vehicle.fuel) {
-        val origin = currentDeviceLocation ?: LatLng(40.485, -3.362)
-        try {
-            val cacheResult = gasolineRepository.getNearbyStations(
-                latitude = origin.latitude,
-                longitude = origin.longitude,
-                fuel = vehicle.fuel,
-                forceRefresh = true
-            )
-
-            fetchedRealStations = cacheResult.stations
-            meta = cacheResult.meta
-            fileStorage.saveGasStationsCache(cacheResult)
-        } catch (_: Exception) {
-            // Fallback to disk cache if network fails
-            fileStorage.loadGasStationsCache()?.let { diskCache ->
-                fetchedRealStations = diskCache.stations
-                meta = diskCache.meta
-            }
-        }
-    }
-
     val alertStateMachine = remember { TripAlertStateMachine().apply { startTrip(400.0, vehicle.maxRangeKm) } }
     var tripState by remember { mutableStateOf(alertStateMachine.state) }
 
-    // Dynamically calculate route polyline points (Origin -> 20km steps -> Destination)
-    val routePolylinePoints = remember(activeDestinationLatLng, currentDeviceLocation) {
+    // Ruta real de conducción (Google Routes). Se pide una sola vez por origen/destino y se
+    // comparte con el mapa para no pagar dos veces la misma consulta. Vacía = sin ruta real.
+    val routesApiClient = remember { RoutesApiClient() }
+    var realRoutePoints by remember { mutableStateOf<List<LatLng>>(emptyList()) }
+    // (origen, destino) para los que ya se intentó obtener la ruta real, con éxito o no. Permite a la
+    // descarga de gasolineras esperar a la ruta definitiva en vez de consultar dos veces.
+    var resolvedRouteFor by remember { mutableStateOf<Pair<LatLng?, LatLng>?>(null) }
+
+    LaunchedEffect(activeDestinationLatLng, currentDeviceLocation, mapsApiKey) {
+        val dest = activeDestinationLatLng
+        val deviceLocation = currentDeviceLocation
+        // Se vacía primero para no evaluar gasolineras contra la ruta de un destino anterior.
+        realRoutePoints = emptyList()
+        if (dest == null) return@LaunchedEffect
+
+        val origin = deviceLocation ?: LatLng(40.485, -3.362)
+        val encoded = routesApiClient.computeRoutePolyline(
+            originLat = origin.latitude,
+            originLng = origin.longitude,
+            destLat = dest.latitude,
+            destLng = dest.longitude,
+            apiKey = mapsApiKey
+        )
+        realRoutePoints = if (encoded.isNullOrBlank()) {
+            emptyList()
+        } else {
+            try {
+                PolyUtil.decode(encoded)
+            } catch (_: IllegalArgumentException) {
+                emptyList()
+            }
+        }
+        resolvedRouteFor = deviceLocation to dest
+    }
+
+    // Polilínea usada para evaluar gasolineras: la ruta real si está disponible; si no
+    // (sin clave, sin red o error de la API), línea recta origen-destino como respaldo.
+    val routePolylinePoints = remember(activeDestinationLatLng, currentDeviceLocation, realRoutePoints) {
         val dest = activeDestinationLatLng
         val origin = currentDeviceLocation ?: LatLng(40.485, -3.362)
-        if (dest != null) {
-            RoutePolylineEvaluator.generateRoutePolyline(
+        when {
+            dest == null -> emptyList()
+            realRoutePoints.size >= 2 -> RoutePolylineEvaluator.thinRoute(
+                realRoutePoints.map { it.latitude to it.longitude }
+            )
+            else -> RoutePolylineEvaluator.generateRoutePolyline(
                 originLat = origin.latitude,
                 originLng = origin.longitude,
                 destLat = dest.latitude,
                 destLng = dest.longitude,
                 stepKm = 20.0
             )
-        } else {
-            emptyList()
+        }
+    }
+
+    // Descarga de gasolineras: con destino, a lo largo de toda la ruta (varias consultas repartidas
+    // sobre la polilínea); sin destino, alrededor de la posición actual.
+    LaunchedEffect(currentDeviceLocation, activeDestinationLatLng, resolvedRouteFor, routePolylinePoints, vehicle.fuel) {
+        val dest = activeDestinationLatLng
+        val origin = currentDeviceLocation ?: LatLng(40.485, -3.362)
+
+        // Con destino, se espera a que la ruta de este origen/destino esté resuelta: así no se
+        // consulta primero contra la línea recta provisional y luego otra vez contra la real.
+        if (dest != null && resolvedRouteFor != (currentDeviceLocation to dest)) return@LaunchedEffect
+
+        try {
+            val result = if (dest != null && routePolylinePoints.size >= 2) {
+                gasolineRepository.getStationsAlongRoute(routePolylinePoints, vehicle.fuel)
+            } else {
+                gasolineRepository.getNearbyStations(
+                    latitude = origin.latitude,
+                    longitude = origin.longitude,
+                    fuel = vehicle.fuel,
+                    forceRefresh = true
+                )
+            }
+
+            fetchedRealStations = result.stations
+            meta = result.meta
+            fileStorage.saveGasStationsCache(result)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Fallback to disk cache if network fails
+            fileStorage.loadGasStationsCache()?.let { diskCache ->
+                fetchedRealStations = diskCache.stations
+                meta = diskCache.meta
+            }
         }
     }
 
@@ -257,6 +311,7 @@ fun MainAppScreen(
                     mapsApiKey = mapsApiKey,
                     activeDestinationName = activeDestinationName,
                     activeDestinationLatLng = activeDestinationLatLng,
+                    baseRoutePoints = realRoutePoints,
                     onConfirmAutonomy = { km ->
                         tripState = alertStateMachine.updateAutonomy(km)
                     },

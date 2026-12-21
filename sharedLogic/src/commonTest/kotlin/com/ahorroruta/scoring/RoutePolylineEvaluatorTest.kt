@@ -29,6 +29,95 @@ class RoutePolylineEvaluatorTest {
     }
 
     @Test
+    fun testSamplePointsEveryIncludesEndpointsAndRespectsInterval() {
+        val route = listOf(Pair(40.0, -3.0), Pair(41.0, -3.0)) // ~111,2 km
+
+        val samples = RoutePolylineEvaluator.samplePointsEvery(route, intervalKm = 30.0, maxPoints = 12)
+
+        assertEquals(5, samples.size)
+        assertEquals(route.first(), samples.first())
+        assertEquals(route.last().first, samples.last().first, 1e-9)
+        for (i in 1 until samples.size) {
+            val d = RoutePolylineEvaluator.haversineDistanceKm(
+                samples[i - 1].first, samples[i - 1].second, samples[i].first, samples[i].second
+            )
+            assertTrue(d <= 30.0, "d=$d")
+        }
+    }
+
+    @Test
+    fun testSamplePointsEveryRespectsMaxPoints() {
+        val route = listOf(Pair(36.0, -3.0), Pair(46.0, -3.0)) // ~1.100 km
+
+        val samples = RoutePolylineEvaluator.samplePointsEvery(route, intervalKm = 30.0, maxPoints = 6)
+
+        assertEquals(6, samples.size)
+    }
+
+    @Test
+    fun testSamplePointsEveryStaysOnRouteAcrossSeveralSegments() {
+        val route = listOf(Pair(40.0, -3.0), Pair(41.0, -3.0), Pair(41.0, -2.0))
+
+        val samples = RoutePolylineEvaluator.samplePointsEvery(route, intervalKm = 25.0, maxPoints = 50)
+
+        samples.forEach { p ->
+            val onRoute = (0 until route.size - 1).minOf { i ->
+                RoutePolylineEvaluator.distanceToSegmentKm(p.first, p.second, route[i], route[i + 1]).first
+            }
+            assertTrue(onRoute < 0.05, "punto fuera de ruta: $p a $onRoute km")
+        }
+        assertEquals(route.last().first, samples.last().first, 1e-9)
+        assertEquals(route.last().second, samples.last().second, 1e-9)
+    }
+
+    @Test
+    fun testSamplePointsEveryHandlesDegenerateRoutes() {
+        assertEquals(emptyList(), RoutePolylineEvaluator.samplePointsEvery(emptyList(), 30.0, 12))
+        val same = listOf(Pair(40.0, -3.0), Pair(40.0, -3.0))
+        assertEquals(1, RoutePolylineEvaluator.samplePointsEvery(same, 30.0, 12).size)
+    }
+
+    private fun station(id: String, lat: Double, lng: Double) =
+        GasStation(id, "S$id", "Repsol", "repsol", "Addr", lat, lng, mapOf(FuelType.GASOLINE_95 to 1.50))
+
+    @Test
+    fun testStationBesideLongSegmentIsFound() {
+        // Un único tramo de ~111 km sin vértices intermedios.
+        val route = listOf(Pair(40.0, -3.0), Pair(41.0, -3.0))
+        // A mitad de tramo y ~0,3 km al este de la carretera.
+        val beside = station("1", 40.5, -2.996)
+
+        val candidates = RoutePolylineEvaluator.evaluateCandidatesAlongRoute(route, listOf(beside))
+
+        assertEquals(1, candidates.size)
+        assertEquals(StationLeg.EN_ROUTE, candidates[0].leg)
+        assertTrue(candidates[0].detourKm <= 0.5, "detour=${candidates[0].detourKm}")
+        assertTrue(candidates[0].distanceAlongRouteKm in 55.0..56.2, "along=${candidates[0].distanceAlongRouteKm}")
+    }
+
+    @Test
+    fun testStationTooFarFromSegmentIsDiscarded() {
+        val route = listOf(Pair(40.0, -3.0), Pair(41.0, -3.0))
+        // ~2 km al este: fuera del radio de 1 km de EN_ROUTE.
+        val tooFar = station("1", 40.5, -2.976)
+
+        assertTrue(RoutePolylineEvaluator.evaluateCandidatesAlongRoute(route, listOf(tooFar)).isEmpty())
+    }
+
+    @Test
+    fun testStationPastRouteEndIsClampedToDestination() {
+        val route = listOf(Pair(40.0, -3.0), Pair(41.0, -3.0))
+        // ~0,5 km más allá del destino.
+        val beyond = station("1", 41.0045, -3.0)
+
+        val candidates = RoutePolylineEvaluator.evaluateCandidatesAlongRoute(route, listOf(beyond))
+
+        assertEquals(1, candidates.size)
+        assertEquals(StationLeg.DESTINATION, candidates[0].leg)
+        assertTrue(candidates[0].distanceAlongRouteKm in 110.5..111.5)
+    }
+
+    @Test
     fun testEvaluateCandidatesAlongRoute() {
         val route = listOf(
             Pair(40.485, -3.362), // Alcalá (km 0)

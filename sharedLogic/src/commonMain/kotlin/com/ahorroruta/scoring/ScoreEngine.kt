@@ -15,6 +15,7 @@ class ScoreEngine(
         val station: GasStation,
         val leg: StationLeg,
         val detourKm: Double,
+        /** Km a lo largo de la ruta desde la posición ACTUAL del vehículo hasta el punto más cercano a la gasolinera. */
         val distanceAlongRouteKm: Double = 0.0
     )
 
@@ -69,7 +70,10 @@ class ScoreEngine(
             val totalScore = wPrice * priceScore + wBrand * brandScore + wDetour * detourScore
 
             // 6. Autonomy Status
-            val totalDistanceToStation = distanceDrivenKm + candidate.distanceAlongRouteKm + candidate.detourKm
+            // distanceAlongRouteKm ya se mide desde la posición actual, y effectiveRemainingKm ya
+            // descuenta distanceDrivenKm: sumarlo aquí contaría los km recorridos dos veces.
+            // El desvío cuenta solo de ida: se llega a la gasolinera y allí se repostará.
+            val totalDistanceToStation = candidate.distanceAlongRouteKm + candidate.detourKm
             val autonomyStatus = when {
                 totalDistanceToStation <= (effectiveRemainingKm - vehicle.reserveKm) -> AutonomyStatus.REACHABLE
                 totalDistanceToStation <= effectiveRemainingKm -> AutonomyStatus.RESERVE_LIMIT
