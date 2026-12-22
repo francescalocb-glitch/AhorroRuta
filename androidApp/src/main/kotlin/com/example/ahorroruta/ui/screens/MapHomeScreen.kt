@@ -52,6 +52,7 @@ import com.ahorroruta.geocoding.CityGeocodingService
 import com.ahorroruta.model.CityLocation
 import com.ahorroruta.model.StationScore
 import com.ahorroruta.model.Vehicle
+import com.ahorroruta.scoring.RoutePolylineEvaluator
 import com.ahorroruta.util.formatPrice
 import com.example.ahorroruta.places.PlacePredictionItem
 import com.example.ahorroruta.places.PlacesAutocompleteManager
@@ -239,6 +240,43 @@ fun MapHomeScreen(
                             Text("❌", style = MaterialTheme.typography.labelMedium)
                         }
                     }
+                }
+            }
+        }
+
+        // Centered Top Frame displaying Total Route Distance (Km) to Destination
+        AnimatedVisibility(
+            visible = destinationLatLng != null && decodedRoutePoints.size >= 2 && isSearchCardMinimized,
+            enter = fadeIn() + slideInVertically(),
+            exit = fadeOut() + slideOutVertically(),
+            modifier = Modifier
+                .padding(top = 16.dp)
+                .align(Alignment.TopCenter)
+        ) {
+            val totalKm = remember(decodedRoutePoints) {
+                val points = decodedRoutePoints.map { it.latitude to it.longitude }
+                RoutePolylineEvaluator.routeLengthKm(points).toInt()
+            }
+
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                ),
+                elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("🏁", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "$totalKm km a ${destinationName ?: "Destino"}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }
