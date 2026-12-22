@@ -60,7 +60,7 @@ fun MainAppScreen(
 ) {
     val context = LocalContext.current
     val fileStorage = remember { LocalFileStorage(context) }
-    val gasolineRepository = remember { GasolineRepository() }
+    val gasolineRepository = remember { GasolineRepository(initialCache = fileStorage.loadGasStationsCache()) }
 
     var currentDeviceLocation by remember { mutableStateOf<LatLng?>(null) }
     var locationState by remember { mutableStateOf(LocationState.PENDING) }
@@ -213,6 +213,8 @@ fun MainAppScreen(
         }
     }
 
+    var dataWarning by remember { mutableStateOf<String?>(null) }
+
     // Descarga de gasolineras: con destino, a lo largo de toda la ruta (varias consultas repartidas
     // sobre la polilínea); sin destino, alrededor de la posición actual.
     LaunchedEffect(currentDeviceLocation, locationState, activeDestinationLatLng, resolvedRouteFor, routePolylinePoints, vehicle.fuel) {
@@ -243,14 +245,19 @@ fun MainAppScreen(
             fetchedRealStations = result.stations
             meta = result.meta
             fileStorage.saveGasStationsCache(result)
+            dataWarning = when {
+                result.isStale -> "⚠️ Sin respuesta de la API: los precios pueden estar desactualizados"
+                result.failedQueries > 0 -> "⚠️ Fallaron algunas consultas: puede haber tramos sin gasolineras"
+                else -> null
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             // Fallback to disk cache if network fails
-            fileStorage.loadGasStationsCache()?.let { diskCache ->
-                fetchedRealStations = diskCache.stations
-                meta = diskCache.meta
-            }
+            dataWarning = "⚠️ No se pudieron actualizar las gasolineras: los datos pueden estar desactualizados"
+            val diskCache = fileStorage.loadGasStationsCache()?.takeIf { it.fuelSlug == vehicle.fuel.slug }
+            fetchedRealStations = diskCache?.stations ?: emptyList()
+            diskCache?.let { meta = it.meta }
         }
     }
 
@@ -296,6 +303,10 @@ fun MainAppScreen(
         } else {
             scores.sortedBy { it.effectivePrice }
         }
+    }
+
+    val routeTotalKm = remember(routePolylinePoints) {
+        RoutePolylineEvaluator.routeLengthKm(routePolylinePoints)
     }
 
     Scaffold(
@@ -349,11 +360,20 @@ fun MainAppScreen(
                 }
             }
 
+            if (selectedTab <= 1) {
+                dataWarning?.let { NoticeBanner(text = it) }
+                val dest = activeDestinationLatLng
+                if (dest != null && resolvedRouteFor == (currentDeviceLocation to dest) && realRoutePoints.size < 2) {
+                    NoticeBanner(text = "⚠️ No se pudo calcular la ruta por carretera: se usa una línea recta y los resultados no son fiables")
+                }
+            }
+
             Box(modifier = Modifier.weight(1f)) {
                 when (selectedTab) {
                     0 -> MapHomeScreen(
                         vehicle = vehicle,
                         scores = cheapestSegmentStations,
+                        routeTotalKm = routeTotalKm,
                         tripAlertState = tripState,
                         meta = meta,
                         mapsApiKey = mapsApiKey,
@@ -383,6 +403,7 @@ fun MainAppScreen(
                     1 -> RoutePlannerScreen(
                         vehicle = vehicle,
                         scores = cheapestSegmentStations,
+                        routeTotalKm = routeTotalKm,
                         meta = meta,
                         tripAlertState = tripState,
                         initialSearchQuery = activeSearchQuery.ifBlank { activeDestinationName ?: "" },

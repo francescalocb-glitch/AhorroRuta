@@ -30,7 +30,7 @@ fun createGasStationMarkerIcon(
     priceText: String,
     isCheapest: Boolean = false
 ): BitmapDescriptor {
-    val width = 230
+    val width = 260
     val height = 95
     val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)

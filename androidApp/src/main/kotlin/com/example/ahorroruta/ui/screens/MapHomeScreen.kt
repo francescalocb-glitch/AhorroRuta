@@ -53,6 +53,7 @@ import com.ahorroruta.model.CityLocation
 import com.ahorroruta.model.StationScore
 import com.ahorroruta.model.Vehicle
 import com.ahorroruta.scoring.RoutePolylineEvaluator
+import com.ahorroruta.scoring.agruparPorTramos
 import com.ahorroruta.util.formatPrice
 import com.example.ahorroruta.places.PlacePredictionItem
 import com.example.ahorroruta.places.PlacesAutocompleteManager
@@ -66,6 +67,7 @@ import kotlinx.coroutines.delay
 fun MapHomeScreen(
     vehicle: Vehicle,
     scores: List<StationScore>,
+    routeTotalKm: Double = 0.0,
     tripAlertState: TripAlertState?,
     meta: ApiMetaDto = ApiMetaDto(),
     mapsApiKey: String = "",
@@ -584,7 +586,7 @@ fun MapHomeScreen(
 
                     Text(
                         if (destinationName != null)
-                            "Gasolineras más baratas por tramos de 20 km & Marcas Preferidas (${displayStations.size} seleccionadas):"
+                            "Gasolineras más baratas por tramos de 20 km & Ofertas (${displayStations.size} seleccionadas):"
                         else
                             "Ordenadas por precio efectivo (Carburante: ${vehicle.fuel.displayName} - ${displayStations.size} encontradas):",
                         style = MaterialTheme.typography.labelMedium,
@@ -599,67 +601,73 @@ fun MapHomeScreen(
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        displayStations.forEach { item ->
-                            val isSelectedStop = selectedStopStation?.station?.id == item.station.id
-                            val isPreferred = vehicle.preferredBrands.any { it.equals(item.station.brandSlug, ignoreCase = true) } ||
-                                    vehicle.loyaltyDiscounts.any { it.brandSlug.equals(item.station.brandSlug, ignoreCase = true) }
+                        agruparPorTramos(displayStations, routeTotalKm).forEach { tramo ->
+                            tramo.titulo?.let { Text(it, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold) }
+                            if (tramo.titulo != null && tramo.gasolineras.isEmpty()) {
+                                Text("Sin gasolineras en este tramo", style = MaterialTheme.typography.labelSmall)
+                            }
+                            tramo.gasolineras.forEach { item ->
+                                val isSelectedStop = selectedStopStation?.station?.id == item.station.id
+                                val isPreferred = vehicle.preferredBrands.any { it.equals(item.station.brandSlug, ignoreCase = true) } ||
+                                        vehicle.loyaltyDiscounts.any { it.brandSlug.equals(item.station.brandSlug, ignoreCase = true) }
 
-                            Card(
-                                colors = CardDefaults.cardColors(
-                                    containerColor = if (isSelectedStop) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
-                                ),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                Card(
+                                    colors = CardDefaults.cardColors(
+                                        containerColor = if (isSelectedStop) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    // Line 1: Station Info (Name, Brand, Preferred Badge, Prices & Leg)
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                Text(
-                                                    item.station.name,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    fontWeight = FontWeight.Bold
-                                                )
-                                                if (isPreferred) {
-                                                    Text("🏷️ Preferida", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                        // Line 1: Station Info (Name, Brand, Preferred Badge, Prices & Leg)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    Text(
+                                                        item.station.name,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                    if (isPreferred) {
+                                                        Text(if (item.applicableDiscount > 0.0) "🏷️ Oferta" else "🏷️ Preferida", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                                    }
                                                 }
+                                                Text(
+                                                    "Precio: ${item.effectivePrice.formatPrice()} (Surtidor: ${item.pumpPrice.formatPrice()}) | ${if (destinationName != null) "Desvío:" else "A"} ${item.detourKm} km",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.secondary
+                                                )
                                             }
-                                            Text(
-                                                "Precio: ${item.effectivePrice.formatPrice()} (Surtidor: ${item.pumpPrice.formatPrice()}) | ${if (destinationName != null) "Desvío:" else "A"} ${item.detourKm} km",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.secondary
-                                            )
                                         }
-                                    }
 
-                                    // Line 2 (Row BELOW station info): Add or Remove Stop Button Option
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.End,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        if (isSelectedStop) {
-                                            TextButton(
-                                                onClick = { selectedStopStation = null },
-                                                modifier = Modifier.height(32.dp)
-                                            ) {
-                                                Text("❌ Quitar Parada de la Ruta", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
-                                            }
-                                        } else {
-                                            TextButton(
-                                                onClick = { selectedStopStation = item },
-                                                modifier = Modifier.height(32.dp)
-                                            ) {
-                                                Text("➕ Añadir Parada a la Ruta", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                        // Line 2 (Row BELOW station info): Add or Remove Stop Button Option
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            if (isSelectedStop) {
+                                                TextButton(
+                                                    onClick = { selectedStopStation = null },
+                                                    modifier = Modifier.height(32.dp)
+                                                ) {
+                                                    Text("❌ Quitar Parada de la Ruta", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                                                }
+                                            } else {
+                                                TextButton(
+                                                    onClick = { selectedStopStation = item },
+                                                    modifier = Modifier.height(32.dp)
+                                                ) {
+                                                    Text("➕ Añadir Parada a la Ruta", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                                }
                                             }
                                         }
                                     }
@@ -736,7 +744,7 @@ fun MapHomeScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        inputAutonomyText.toDoubleOrNull()?.let { km ->
+                        inputAutonomyText.replace(',', '.').toDoubleOrNull()?.let { km ->
                             onConfirmAutonomy(km)
                         }
                         showAutonomyDialog = false

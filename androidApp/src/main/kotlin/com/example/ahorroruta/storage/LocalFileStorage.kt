@@ -1,11 +1,12 @@
 package com.example.ahorroruta.storage
 
 import android.content.Context
+import android.util.Log
 import com.ahorroruta.api.CachedStationsResult
 import com.ahorroruta.model.LoyaltyDiscount
 import com.ahorroruta.model.Vehicle
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 
@@ -17,8 +18,13 @@ data class VehiclesStorageDto(
 
 @Serializable
 data class UserPreferencesDto(
-    val gasolineras_cercanas: Double = 5.0
-)
+    @SerialName("gasolineras_cercanas")
+    val gasolinerasCercanas: Double = 5.0
+) {
+    @Suppress("PropertyName")
+    val gasolineras_cercanas: Double
+        get() = gasolinerasCercanas
+}
 
 class LocalFileStorage(
     private val context: Context
@@ -41,12 +47,26 @@ class LocalFileStorage(
     private val preferencesFile: File
         get() = File(context.filesDir, "user_preferences_v1.json")
 
+    private fun writeTextAtomic(targetFile: File, content: String) {
+        val parentDir = targetFile.parentFile ?: context.filesDir
+        val tempFile = File(parentDir, "${targetFile.name}.tmp")
+        tempFile.writeText(content)
+        if (!tempFile.renameTo(targetFile)) {
+            if (targetFile.exists()) {
+                targetFile.delete()
+            }
+            tempFile.renameTo(targetFile)
+        }
+    }
+
     fun saveVehicles(vehicles: List<Vehicle>, activeVehicleName: String) {
         try {
             val dto = VehiclesStorageDto(vehicles = vehicles, activeVehicleName = activeVehicleName)
-            val content = json.encodeToString(dto)
-            vehiclesFile.writeText(content)
-        } catch (_: Exception) {}
+            val content = json.encodeToString(VehiclesStorageDto.serializer(), dto)
+            writeTextAtomic(vehiclesFile, content)
+        } catch (e: Exception) {
+            Log.e("LocalFileStorage", "Error al guardar vehículos en disco", e)
+        }
     }
 
     fun loadVehicles(): Pair<List<Vehicle>, Vehicle>? {
@@ -58,16 +78,19 @@ class LocalFileStorage(
             if (dto.vehicles.isEmpty()) return null
             val active = dto.vehicles.find { it.name == dto.activeVehicleName } ?: dto.vehicles.first()
             Pair(dto.vehicles, active)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e("LocalFileStorage", "Error al cargar vehículos desde disco", e)
             null
         }
     }
 
     fun saveDiscounts(discounts: List<LoyaltyDiscount>) {
         try {
-            val content = json.encodeToString(discounts)
-            discountsFile.writeText(content)
-        } catch (_: Exception) {}
+            val content = json.encodeToString(kotlinx.serialization.builtins.ListSerializer(LoyaltyDiscount.serializer()), discounts)
+            writeTextAtomic(discountsFile, content)
+        } catch (e: Exception) {
+            Log.e("LocalFileStorage", "Error al guardar descuentos de ofertas", e)
+        }
     }
 
     fun loadDiscounts(): List<LoyaltyDiscount>? {
@@ -76,16 +99,19 @@ class LocalFileStorage(
             val content = discountsFile.readText()
             if (content.isBlank()) return null
             json.decodeFromString<List<LoyaltyDiscount>>(content)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e("LocalFileStorage", "Error al cargar descuentos de ofertas", e)
             null
         }
     }
 
     fun saveGasStationsCache(cache: CachedStationsResult) {
         try {
-            val content = json.encodeToString(cache)
-            gasStationsCacheFile.writeText(content)
-        } catch (_: Exception) {}
+            val content = json.encodeToString(CachedStationsResult.serializer(), cache)
+            writeTextAtomic(gasStationsCacheFile, content)
+        } catch (e: Exception) {
+            Log.e("LocalFileStorage", "Error al guardar la caché de gasolineras", e)
+        }
     }
 
     fun loadGasStationsCache(): CachedStationsResult? {
@@ -94,16 +120,19 @@ class LocalFileStorage(
             val content = gasStationsCacheFile.readText()
             if (content.isBlank()) return null
             json.decodeFromString<CachedStationsResult>(content)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e("LocalFileStorage", "Error al cargar la caché de gasolineras", e)
             null
         }
     }
 
     fun saveUserPreferences(prefs: UserPreferencesDto) {
         try {
-            val content = json.encodeToString(prefs)
-            preferencesFile.writeText(content)
-        } catch (_: Exception) {}
+            val content = json.encodeToString(UserPreferencesDto.serializer(), prefs)
+            writeTextAtomic(preferencesFile, content)
+        } catch (e: Exception) {
+            Log.e("LocalFileStorage", "Error al guardar preferencias de usuario", e)
+        }
     }
 
     fun loadUserPreferences(): UserPreferencesDto {
@@ -112,7 +141,8 @@ class LocalFileStorage(
             val content = preferencesFile.readText()
             if (content.isBlank()) UserPreferencesDto()
             else json.decodeFromString<UserPreferencesDto>(content)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.e("LocalFileStorage", "Error al cargar preferencias de usuario", e)
             UserPreferencesDto()
         }
     }

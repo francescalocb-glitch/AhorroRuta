@@ -19,7 +19,9 @@ class GasolineRepositoryRouteTest {
         override suspend fun fetchNearbyStations(
             latitude: Double,
             longitude: Double,
-            fuelSlug: String
+            fuelSlug: String,
+            radiusKm: Double,
+            brandSlug: String?
         ): NearbyStationsResponseDto {
             calls.add(latitude to longitude)
             return handler(latitude, longitude)

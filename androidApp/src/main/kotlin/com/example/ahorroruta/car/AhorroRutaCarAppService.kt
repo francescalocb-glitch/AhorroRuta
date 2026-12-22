@@ -1,26 +1,44 @@
 package com.example.ahorroruta.car
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.car.app.CarAppService
 import androidx.car.app.CarContext
 import androidx.car.app.Screen
 import androidx.car.app.Session
+import androidx.car.app.constraints.ConstraintManager
 import androidx.car.app.model.Action
-import androidx.car.app.model.CarColor
-import androidx.car.app.model.CarIcon
+import androidx.car.app.model.ActionStrip
 import androidx.car.app.model.ItemList
 import androidx.car.app.model.ListTemplate
 import androidx.car.app.model.Row
 import androidx.car.app.model.Template
 import androidx.car.app.validation.HostValidator
-import com.ahorroruta.autonomy.TripAlertStateMachine
-import com.ahorroruta.model.FuelType
-import com.ahorroruta.model.GasStation
-import com.ahorroruta.model.LoyaltyDiscount
-import com.ahorroruta.model.StationLeg
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import com.ahorroruta.api.GasolineRepository
+import com.ahorroruta.model.StationScore
 import com.ahorroruta.model.Vehicle
+import com.ahorroruta.scoring.RoutePolylineEvaluator
 import com.ahorroruta.scoring.ScoreEngine
+import com.ahorroruta.util.formatPrice
+import com.example.ahorroruta.storage.LocalFileStorage
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
+import com.google.android.gms.tasks.CancellationTokenSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 class AhorroRutaCarAppService : CarAppService() {
 
@@ -39,67 +57,131 @@ class AhorroRutaSession : Session() {
     }
 }
 
+/** Gasolineras reales cercanas, con el vehículo, las ofertas y el radio guardados en el teléfono. */
 class PoiListScreen(carContext: CarContext) : Screen(carContext) {
 
-    private val vehicle = Vehicle(
-        fuel = FuelType.GASOLINE_95,
-        maxRangeKm = 600.0,
-        reserveKm = 50.0,
-        preferredBrands = listOf("repsol", "galp"),
-        loyaltyDiscounts = listOf(
-            LoyaltyDiscount("repsol", listOf(FuelType.GASOLINE_95), discountEurL = 0.36),
-            LoyaltyDiscount("galp", listOf(FuelType.GASOLINE_95), discountEurL = 0.05)
-        )
-    )
+    private val storage = LocalFileStorage(carContext)
+    private val repository = GasolineRepository(initialCache = storage.loadGasStationsCache())
+    private val locationClient = LocationServices.getFusedLocationProviderClient(carContext)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
-    private val tripStateMachine = TripAlertStateMachine().apply { startTrip(400.0, vehicle.maxRangeKm) }
+    private var loadJob: Job? = null
+    private var isLoading = true
+    private var isStale = false
+    private var message = ""
+    private var scores: List<StationScore> = emptyList()
 
-    private val mockStations = listOf(
-        GasStation("1", "Repsol Alcala", "Repsol", "repsol", "Av. Complutense 20", 40.485, -3.362, mapOf(FuelType.GASOLINE_95 to 1.62, FuelType.DIESEL to 1.50)),
-        GasStation("2", "Galp M-30", "Galp", "galp", "Autovia M-30 km 14", 40.430, -3.660, mapOf(FuelType.GASOLINE_95 to 1.58, FuelType.DIESEL to 1.48)),
-        GasStation("3", "Plenoil San Fernando", "Plenoil", "plenoil", "Poligono Henares", 40.460, -3.520, mapOf(FuelType.GASOLINE_95 to 1.42, FuelType.DIESEL to 1.34)),
-        GasStation("4", "Shell Atocha", "Shell", "shell", "Paseo Infanta Isabel", 40.407, -3.689, mapOf(FuelType.GASOLINE_95 to 1.64, FuelType.DIESEL to 1.52))
-    )
+    init {
+        lifecycle.addObserver(object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                scope.cancel()
+            }
+        })
+        load()
+    }
 
-    private val candidates = listOf(
-        ScoreEngine.Candidate(mockStations[0], StationLeg.ORIGIN, detourKm = 0.8, distanceAlongRouteKm = 2.0),
-        ScoreEngine.Candidate(mockStations[1], StationLeg.EN_ROUTE, detourKm = 0.4, distanceAlongRouteKm = 25.0),
-        ScoreEngine.Candidate(mockStations[2], StationLeg.EN_ROUTE, detourKm = 0.9, distanceAlongRouteKm = 18.0),
-        ScoreEngine.Candidate(mockStations[3], StationLeg.DESTINATION, detourKm = 0.5, distanceAlongRouteKm = 38.0)
-    )
+    private fun load() {
+        loadJob?.cancel()
+        isLoading = true
+        loadJob = scope.launch {
+            scores = emptyList()
+            isStale = false
+            try {
+                val location = currentLocation()
+                if (location == null) {
+                    message = "Sin ubicación. Abre AhorroRuta en el teléfono y concede el permiso."
+                } else {
+                    val (lat, lng) = location
+                    // Se leen en cada carga para recoger los cambios hechos en el teléfono
+                    var vehicle = storage.loadVehicles()?.second ?: Vehicle()
+                    storage.loadDiscounts()?.let { vehicle = vehicle.copy(loyaltyDiscounts = it) }
+                    val radiusKm = storage.loadUserPreferences().gasolinerasCercanas.coerceIn(1.0, 50.0)
+
+                    val result = repository.getNearbyStations(lat, lng, vehicle.fuel, forceRefresh = true)
+                    isStale = result.isStale
+                    val candidates = RoutePolylineEvaluator.evaluateNearbyCandidates(lat, lng, result.stations, radiusKm)
+                    scores = ScoreEngine().calculateScores(candidates, vehicle).sortedBy { it.effectivePrice }
+                    message = "No hay gasolineras en el radio configurado."
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                message = "No se pudieron cargar las gasolineras. Revisa la conexión."
+            }
+            isLoading = false
+            invalidate()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun currentLocation(): Pair<Double, Double>? {
+        val granted = listOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ).any { carContext.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+        if (!granted) return null
+
+        val current = withTimeoutOrNull(10_000L) {
+            suspendCancellableCoroutine<Pair<Double, Double>?> { continuation ->
+                val token = CancellationTokenSource()
+                continuation.invokeOnCancellation { token.cancel() }
+                locationClient.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, token.token)
+                    .addOnCompleteListener { task ->
+                        val loc = if (task.isSuccessful) task.result else null
+                        if (continuation.isActive) continuation.resume(loc?.let { it.latitude to it.longitude })
+                    }
+            }
+        }
+        return current ?: suspendCancellableCoroutine { continuation ->
+            locationClient.lastLocation.addOnCompleteListener { task ->
+                val loc = if (task.isSuccessful) task.result else null
+                if (continuation.isActive) continuation.resume(loc?.let { it.latitude to it.longitude })
+            }
+        }
+    }
 
     override fun onGetTemplate(): Template {
-        val scores = ScoreEngine().calculateScores(
-            candidates = candidates,
-            vehicle = vehicle,
-            initialRangeKm = tripStateMachine.state?.initialRangeKm ?: vehicle.maxRangeKm,
-            distanceDrivenKm = tripStateMachine.state?.distanceDrivenKm ?: 0.0
-        )
+        val builder = ListTemplate.Builder()
+            .setTitle(if (isStale) "AhorroRuta - Precios sin actualizar" else "AhorroRuta - Gasolineras cercanas")
+            .setHeaderAction(Action.APP_ICON)
 
-        val itemListBuilder = ItemList.Builder()
+        if (isLoading) return builder.setLoading(true).build()
 
-        scores.forEach { item ->
-            val title = "${item.station.name} (${item.leg.displayName})"
-            val subText = "Efectivo: ${item.effectivePrice} €/L | Surtidor: ${item.pumpPrice} €/L | Desvío: ${item.detourKm} km | ${item.autonomyStatus.displayName}"
-
-            val row = Row.Builder()
-                .setTitle(title)
-                .addText(subText)
-                .setOnClickListener {
-                    // 1-tap navigation intent
-                    val uri = Uri.parse("geo:${item.station.latitude},${item.station.longitude}?q=${item.station.latitude},${item.station.longitude}(${item.station.name})")
-                    val intent = Intent(Intent.ACTION_VIEW, uri)
-                    carContext.startCarApp(intent)
-                }
-                .build()
-
-            itemListBuilder.addItem(row)
+        val maxRows = if (carContext.carAppApiLevel >= 2) {
+            carContext.getCarService(ConstraintManager::class.java)
+                .getContentLimit(ConstraintManager.CONTENT_LIMIT_TYPE_LIST)
+        } else {
+            6
         }
 
-        return ListTemplate.Builder()
-            .setTitle("AhorroRuta - Gasolineras en Ruta")
-            .setSingleList(itemListBuilder.build())
-            .setHeaderAction(Action.APP_ICON)
+        val items = ItemList.Builder().setNoItemsMessage(message)
+        scores.take(maxRows).forEach { item ->
+            val offer = if (item.applicableDiscount > 0.0) " | Oferta" else ""
+            items.addItem(
+                Row.Builder()
+                    .setTitle(item.station.name.ifBlank { item.station.brand.ifBlank { "Gasolinera" } })
+                    .addText("${item.effectivePrice.formatPrice()} | A ${item.detourKm} km$offer")
+                    .setOnClickListener { navigateTo(item) }
+                    .build()
+            )
+        }
+
+        val refresh = Action.Builder()
+            .setTitle("Actualizar")
+            .setOnClickListener {
+                load()
+                invalidate()
+            }
             .build()
+
+        return builder
+            .setSingleList(items.build())
+            .setActionStrip(ActionStrip.Builder().addAction(refresh).build())
+            .build()
+    }
+
+    private fun navigateTo(item: StationScore) {
+        val uri = Uri.parse("geo:${item.station.latitude},${item.station.longitude}")
+        carContext.startCarApp(Intent(CarContext.ACTION_NAVIGATE, uri))
     }
 }

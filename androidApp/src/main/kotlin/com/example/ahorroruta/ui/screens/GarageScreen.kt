@@ -132,8 +132,8 @@ fun GarageScreen(
                                             name = nameText.ifBlank { "Mi Vehículo" },
                                             licensePlate = plateText.trim().uppercase(),
                                             fuel = fuel,
-                                            maxRangeKm = maxRangeText.toDoubleOrNull() ?: 600.0,
-                                            reserveKm = reserveText.toDoubleOrNull() ?: 50.0
+                                            maxRangeKm = maxRangeText.replace(',', '.').toDoubleOrNull() ?: 600.0,
+                                            reserveKm = reserveText.replace(',', '.').toDoubleOrNull() ?: 50.0
                                         )
                                         onSaveVehicle(updated)
                                     }
@@ -146,7 +146,7 @@ fun GarageScreen(
                     OutlinedTextField(
                         value = maxRangeText,
                         onValueChange = { newValue: String ->
-                            maxRangeText = newValue.filter { it.isDigit() || it == '.' }
+                            maxRangeText = newValue.filter { it.isDigit() || it == '.' || it == ',' }
                         },
                         label = { Text("Autonomía Máxima (km)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -158,7 +158,7 @@ fun GarageScreen(
                     OutlinedTextField(
                         value = reserveText,
                         onValueChange = { newValue: String ->
-                            reserveText = newValue.filter { it.isDigit() || it == '.' }
+                            reserveText = newValue.filter { it.isDigit() || it == '.' || it == ',' }
                         },
                         label = { Text("Margen de Reserva de Seguridad (km)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -168,8 +168,8 @@ fun GarageScreen(
 
                     Button(
                         onClick = {
-                            val maxRange = maxRangeText.toDoubleOrNull() ?: 600.0
-                            val reserve = reserveText.toDoubleOrNull() ?: 50.0
+                            val maxRange = maxRangeText.replace(',', '.').toDoubleOrNull() ?: 600.0
+                            val reserve = reserveText.replace(',', '.').toDoubleOrNull() ?: 50.0
                             val updatedVehicle = activeVehicle.copy(
                                 name = nameText.ifBlank { "Mi Vehículo" },
                                 licensePlate = plateText.trim().uppercase(),
