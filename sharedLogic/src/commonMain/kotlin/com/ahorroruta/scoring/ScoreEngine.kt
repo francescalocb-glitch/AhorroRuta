@@ -93,7 +93,8 @@ class ScoreEngine(
                 brandScore = brandScore,
                 detourScore = detourScore,
                 totalScore = totalScore,
-                autonomyStatus = autonomyStatus
+                autonomyStatus = autonomyStatus,
+                distanceAlongRouteKm = candidate.distanceAlongRouteKm
             )
         }.sortedByDescending { it.totalScore }
     }
@@ -120,13 +121,14 @@ class ScoreEngine(
             val segmentScores = groupedBySegment[segmentIndex] ?: continue
 
             // 1. Sort stations in segment by effective price (pumpPrice - applicableDiscount) ASC
-            // 2. Select top 2 cheapest gas stations for this segment
-            val top2Segment = segmentScores.sortedWith(
+            val sorted = segmentScores.sortedWith(
                 compareBy<StationScore> { it.effectivePrice }
                     .thenByDescending { it.totalScore }
-            ).take(topCountPerSegment)
+            )
 
-            result.addAll(top2Segment)
+            // Las más baratas y, además, todas las que tienen oferta del usuario
+            result.addAll(sorted.take(topCountPerSegment))
+            result.addAll(sorted.filter { it.applicableDiscount > 0.0 })
         }
 
         return result.distinctBy { it.station.id }

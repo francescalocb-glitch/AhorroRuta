@@ -42,17 +42,20 @@ import com.ahorroruta.model.AutonomyStatus
 import com.ahorroruta.model.CityLocation
 import com.ahorroruta.model.StationScore
 import com.ahorroruta.model.Vehicle
+import com.ahorroruta.scoring.agruparPorTramos
 import com.ahorroruta.util.formatPrice
 import com.example.ahorroruta.places.PlacePredictionItem
 import com.example.ahorroruta.places.PlacesAutocompleteManager
 import com.example.ahorroruta.storage.LocalFileStorage
 import com.example.ahorroruta.storage.UserPreferencesDto
 import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.milliseconds
 
 @Composable
 fun RoutePlannerScreen(
     vehicle: Vehicle,
     scores: List<StationScore>,
+    routeTotalKm: Double = 0.0,
     meta: ApiMetaDto,
     tripAlertState: TripAlertState?,
     initialSearchQuery: String = "",
@@ -60,7 +63,7 @@ fun RoutePlannerScreen(
     onConfirmAutonomy: (Double) -> Unit,
     onDismissAlert: () -> Unit,
     onSelectCityDestination: (CityLocation?) -> Unit = {},
-    onUserPrefsChanged: (UserPreferencesDto) -> Unit = {}
+    onUserPrefsChanged: (UserPreferencesDto) -> Unit = {},
 ) {
     val context = LocalContext.current
     val fileStorage = remember { LocalFileStorage(context) }
@@ -77,17 +80,17 @@ fun RoutePlannerScreen(
     var inputAutonomyText by remember { mutableStateOf(vehicle.maxRangeKm.toString()) }
 
     var predictions by remember { mutableStateOf<List<PlacePredictionItem>>(emptyList()) }
-    var isSearchFocused by remember { mutableStateOf(false) }
+    var isSearchFocused by remember { mutableStateOf(value = false) }
 
     var matchedCities by remember(destinationText) { mutableStateOf(geocodingService.searchCities(destinationText)) }
-    var selectedCity by remember(destinationText) { mutableStateOf<CityLocation?>(geocodingService.findBestMatch(destinationText)) }
+    var selectedCity by remember(destinationText) { mutableStateOf(geocodingService.findBestMatch(destinationText)) }
 
     // Real-time Places Autocomplete search (300ms debounce)
     LaunchedEffect(destinationText) {
         if (destinationText.isBlank()) {
             predictions = emptyList()
         } else {
-            delay(300)
+            delay(300.milliseconds)
             placesManager.findPredictions(destinationText) { results ->
                 predictions = results
             }
@@ -115,10 +118,10 @@ fun RoutePlannerScreen(
                         onValueChange = { newValue: String ->
                             val digitsOnly = newValue.filter { it.isDigit() }
                             val num = digitsOnly.toDoubleOrNull()
-                            if (num != null && num > 50.0) {
-                                gasolinerasCercanasText = "50"
+                            gasolinerasCercanasText = if ((num != null) && (num > 50.0)) {
+                                "50"
                             } else {
-                                gasolinerasCercanasText = digitsOnly
+                                digitsOnly
                             }
                         },
                         label = { Text("Radio de Búsqueda de Gasolineras (km)") },
@@ -131,7 +134,7 @@ fun RoutePlannerScreen(
                     Button(
                         onClick = {
                             val kmVal = gasolinerasCercanasText.toDoubleOrNull()?.coerceIn(1.0, 50.0) ?: 5.0
-                            val updatedPrefs = UserPreferencesDto(gasolineras_cercanas = kmVal)
+                            val updatedPrefs = UserPreferencesDto(gasolinerasCercanas = kmVal)
                             userPrefs = updatedPrefs
                             fileStorage.saveUserPreferences(updatedPrefs)
                             onUserPrefsChanged(updatedPrefs)
@@ -157,7 +160,9 @@ fun RoutePlannerScreen(
                         label = { Text("Origen (Radio max 3.0 km)") },
                         trailingIcon = {
                             if (originText.isNotEmpty()) {
-                                IconButton(onClick = { originText = "" }) {
+                                IconButton(
+                                    onClick = { originText = "" }
+                                ) {
                                     Text("❌")
                                 }
                             }
@@ -179,13 +184,15 @@ fun RoutePlannerScreen(
                         label = { Text("Buscar Población de Destino (Radio max 1.0 km)") },
                         trailingIcon = {
                             if (destinationText.isNotEmpty()) {
-                                IconButton(onClick = {
-                                    destinationText = ""
-                                    predictions = emptyList()
-                                    matchedCities = emptyList()
-                                    selectedCity = null
-                                    onSelectCityDestination(null)
-                                }) {
+                                IconButton(
+                                    onClick = {
+                                        destinationText = ""
+                                        predictions = emptyList()
+                                        matchedCities = emptyList()
+                                        selectedCity = null
+                                        onSelectCityDestination(null)
+                                    }
+                                ) {
                                     Text("❌")
                                 }
                             }
@@ -221,17 +228,19 @@ fun RoutePlannerScreen(
                                                     val cityLoc = if (latLng != null) {
                                                         CityLocation(name, name, latLng.latitude, latLng.longitude)
                                                     } else {
-                                                        geocodingService.findBestMatch(name) ?: CityLocation(name, name, 42.343, -3.696)
+                                                        geocodingService.findBestMatch(name)
                                                     }
-                                                    selectedCity = cityLoc
                                                     predictions = emptyList()
                                                     isSearchFocused = false
-                                                    onSelectCityDestination(cityLoc)
+                                                    if (cityLoc != null) {
+                                                        selectedCity = cityLoc
+                                                        onSelectCityDestination(cityLoc)
+                                                    }
                                                 }
                                             }
                                             .padding(10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Text("📍", style = MaterialTheme.typography.titleMedium)
                                         Column(modifier = Modifier.weight(1f)) {
@@ -249,7 +258,7 @@ fun RoutePlannerScreen(
                     if (matchedCities.isNotEmpty()) {
                         Text("Poblaciones Localizadas (Selecciona una):", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                         matchedCities.forEach { city ->
-                            val isSelected = selectedCity?.name?.lowercase() == city.name.lowercase()
+                            val isSelected = selectedCity?.name?.equals(city.name, ignoreCase = true) == true
                             Card(
                                 colors = CardDefaults.cardColors(
                                     containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
@@ -305,9 +314,11 @@ fun RoutePlannerScreen(
                             label = { Text("Ajustar Autonomía (km)") },
                             modifier = Modifier.weight(1f)
                         )
-                        Button(onClick = {
-                            inputAutonomyText.toDoubleOrNull()?.let { km -> onConfirmAutonomy(km) }
-                        }) {
+                        Button(
+                            onClick = {
+                                inputAutonomyText.replace(',', '.').toDoubleOrNull()?.let { km -> onConfirmAutonomy(km) }
+                            }
+                        ) {
                             Text("Confirmar")
                         }
                     }
@@ -345,8 +356,14 @@ fun RoutePlannerScreen(
                 Text("No se encontraron gasolineras compatibles en el radio configurado.", style = MaterialTheme.typography.bodyMedium)
             }
         } else {
-            items(scores) { scoreItem: StationScore ->
-                StationScoreCard(score = scoreItem, vehicle = vehicle)
+            agruparPorTramos(scores, routeTotalKm).forEach { tramo ->
+                tramo.titulo?.let { item { Text(it, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) } }
+                if ((tramo.titulo != null) && tramo.gasolineras.isEmpty()) {
+                    item { Text("Sin gasolineras en este tramo", style = MaterialTheme.typography.bodySmall) }
+                }
+                items(tramo.gasolineras) { scoreItem: StationScore ->
+                    StationScoreCard(score = scoreItem, vehicle = vehicle)
+                }
             }
         }
 
@@ -385,7 +402,7 @@ fun StationScoreCard(score: StationScore, vehicle: Vehicle) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(score.station.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     if (isPreferred) {
-                        Text("🏷️ Preferida", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                        Text(if (score.applicableDiscount > 0.0) "🏷️ Oferta" else "🏷️ Preferida", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                     }
                 }
                 Text(score.leg.displayName, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)

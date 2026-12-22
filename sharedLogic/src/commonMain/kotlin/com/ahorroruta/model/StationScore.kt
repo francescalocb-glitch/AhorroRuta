@@ -14,5 +14,6 @@ data class StationScore(
     val brandScore: Double,
     val detourScore: Double,
     val totalScore: Double,
-    val autonomyStatus: AutonomyStatus
+    val autonomyStatus: AutonomyStatus,
+    val distanceAlongRouteKm: Double = 0.0
 )

@@ -6,7 +6,9 @@ import com.ahorroruta.scoring.RoutePolylineEvaluator
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.datetime.Clock
 import kotlinx.serialization.Serializable
@@ -19,11 +21,13 @@ data class CachedStationsResult(
     val isStale: Boolean,
     val fetchedAtEpochSeconds: Long,
     /** Consultas de la ruta que fallaron: si es > 0 puede haber tramos sin gasolineras. */
-    val failedQueries: Int = 0
+    val failedQueries: Int = 0,
+    val fuelSlug: String = FuelType.GASOLINE_95.slug
 )
 
 class GasolineRepository(
-    private val apiClient: NearbyStationsSource = GasolineApiClient()
+    private val apiClient: NearbyStationsSource = GasolineApiClient(),
+    initialCache: CachedStationsResult? = null
 ) {
     companion object {
         /** Separación máxima entre consultas a lo largo de la ruta (km). Ajustar al radio real de la API. */
@@ -32,10 +36,12 @@ class GasolineRepository(
         private const val MAX_CONCURRENT_QUERIES = 4
     }
 
-    private var cachedResult: CachedStationsResult? = null
+    private val cacheMutex = Mutex()
+    private var cachedResult: CachedStationsResult? = initialCache
 
     fun getCachedData(): CachedStationsResult? = cachedResult
 
+    @Suppress("unused")
     fun setInitialCache(cache: CachedStationsResult) {
         if (cachedResult == null) {
             cachedResult = cache
@@ -49,11 +55,11 @@ class GasolineRepository(
         forceRefresh: Boolean = false
     ): CachedStationsResult {
         val now = Clock.System.now().epochSeconds
-        val currentCache = cachedResult
+        val currentCache = cacheMutex.withLock { cachedResult }
 
-        if (!forceRefresh && currentCache != null) {
+        if (!forceRefresh && currentCache != null && currentCache.fuelSlug == fuel.slug) {
             val cacheAge = now - currentCache.fetchedAtEpochSeconds
-            if (cacheAge < 86400 && !currentCache.isStale && currentCache.stations.isNotEmpty()) {
+            if (cacheAge < 3600 && !currentCache.isStale && currentCache.stations.isNotEmpty()) {
                 return currentCache
             }
         }
@@ -65,19 +71,22 @@ class GasolineRepository(
                 meta = response.meta,
                 stations = domainStations,
                 isStale = false,
-                fetchedAtEpochSeconds = now
+                fetchedAtEpochSeconds = now,
+                fuelSlug = fuel.slug
             )
-            cachedResult = newResult
+            cacheMutex.withLock { cachedResult = newResult }
             newResult
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (currentCache != null && currentCache.stations.isNotEmpty()) {
-                val staleResult = currentCache.copy(isStale = true)
-                cachedResult = staleResult
-                staleResult
-            } else {
-                throw e
+            cacheMutex.withLock {
+                if (currentCache != null && currentCache.stations.isNotEmpty()) {
+                    val staleResult = currentCache.copy(isStale = true)
+                    cachedResult = staleResult
+                    staleResult
+                } else {
+                    throw e
+                }
             }
         }
     }
@@ -99,12 +108,14 @@ class GasolineRepository(
         require(routePoints.isNotEmpty()) { "La ruta no puede estar vacía" }
 
         val now = Clock.System.now().epochSeconds
-        val currentCache = cachedResult
+        val currentCache = cacheMutex.withLock { cachedResult }
         val queryPoints = RoutePolylineEvaluator.samplePointsEvery(routePoints, queryIntervalKm, maxQueries)
 
         val semaphore = Semaphore(MAX_CONCURRENT_QUERIES)
         val outcomes: List<Result<NearbyStationsResponseDto>> = coroutineScope {
-            queryPoints.map { (lat, lng) ->
+            queryPoints.map { point ->
+                val lat = point.first
+                val lng = point.second
                 async {
                     semaphore.withPermit {
                         try {
@@ -112,7 +123,7 @@ class GasolineRepository(
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            Result.failure<NearbyStationsResponseDto>(e)
+                            Result.failure(e)
                         }
                     }
                 }
@@ -123,12 +134,15 @@ class GasolineRepository(
         val failed = outcomes.size - responses.size
 
         if (responses.isEmpty()) {
-            if (currentCache != null && currentCache.stations.isNotEmpty()) {
-                val staleResult = currentCache.copy(isStale = true)
-                cachedResult = staleResult
-                return staleResult
+            return cacheMutex.withLock {
+                if (currentCache != null && currentCache.stations.isNotEmpty()) {
+                    val staleResult = currentCache.copy(isStale = true)
+                    cachedResult = staleResult
+                    staleResult
+                } else {
+                    throw outcomes.first().exceptionOrNull() ?: IllegalStateException("Sin respuesta de la API")
+                }
             }
-            throw outcomes.first().exceptionOrNull() ?: IllegalStateException("Sin respuesta de la API")
         }
 
         val stations = responses
@@ -140,9 +154,10 @@ class GasolineRepository(
             stations = stations,
             isStale = false,
             fetchedAtEpochSeconds = now,
-            failedQueries = failed
+            failedQueries = failed,
+            fuelSlug = fuel.slug
         )
-        cachedResult = result
+        cacheMutex.withLock { cachedResult = result }
         return result
     }
 }
