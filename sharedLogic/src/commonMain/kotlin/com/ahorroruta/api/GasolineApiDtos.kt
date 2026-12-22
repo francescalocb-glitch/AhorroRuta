@@ -33,25 +33,12 @@ data class NearbyStationApiDto(
     fun toDomain(activeFuel: FuelType = FuelType.GASOLINE_95): GasStation {
         val bName = brand?.name ?: brand?.slug?.replaceFirstChar { it.uppercase() } ?: name
         val bSlug = brand?.slug ?: bName.lowercase().replace(" ", "_")
-        val priceVal = price ?: 0.0
-
-        val pricesMap = mutableMapOf<FuelType, Double>()
-        pricesMap[activeFuel] = priceVal
-
-        // Ensure all fuel types have a valid price entry so ScoreEngine can evaluate any active vehicle fuel type
-        FuelType.entries.forEach { fuelType ->
-            if (!pricesMap.containsKey(fuelType)) {
-                val delta = when (fuelType) {
-                    FuelType.GASOLINE_95 -> 0.0
-                    FuelType.GASOLINE_98 -> 0.12
-                    FuelType.DIESEL -> -0.10
-                    FuelType.DIESEL_PREMIUM -> -0.02
-                    FuelType.LPG -> -0.35
-                    FuelType.CNG -> -0.15
-                }
-                pricesMap[fuelType] = (priceVal + delta).coerceAtLeast(0.50)
-            }
-        }
+        // La API solo devuelve el precio del combustible pedido (activeFuel): no se inventan los demás.
+        // Sin precio válido el mapa queda vacío y ScoreEngine descarta la gasolinera.
+        val pricesMap: Map<FuelType, Double> = price
+            ?.takeIf { it > 0.0 }
+            ?.let { mapOf(activeFuel to it) }
+            ?: emptyMap()
 
         return GasStation(
             id = id.toString(),
