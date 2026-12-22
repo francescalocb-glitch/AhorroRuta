@@ -267,7 +267,9 @@ fun MainAppScreen(
         if (activeDestinationLatLng != null) {
             scoreEngine.selectTop2CheapestPerSegment(scores, dynamicCandidates, segmentSizeKm = 20.0, topCountPerSegment = 2)
         } else {
-            scores
+            // Sin destino la lista se muestra "ordenada por precio efectivo" (así lo indica la pantalla);
+            // calculateScores devuelve por puntuación total, así que se reordena aquí.
+            scores.sortedBy { it.effectivePrice }
         }
     }
 
