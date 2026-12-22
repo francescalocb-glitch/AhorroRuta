@@ -2,9 +2,12 @@ package com.ahorroruta.model
 
 import kotlinx.serialization.Serializable
 
+/** Id del vehículo que la app crea sola en el primer arranque, hasta que el usuario lo configura en Garaje. */
+const val DEFAULT_VEHICLE_ID = "veh_default"
+
 @Serializable
 data class Vehicle(
-    val id: String = "veh_default",
+    val id: String = DEFAULT_VEHICLE_ID,
     val name: String = "Mi Vehículo",
     val licensePlate: String = "",
     val fuel: FuelType = FuelType.GASOLINE_95,
@@ -14,6 +17,10 @@ data class Vehicle(
     val excludedBrands: List<String> = emptyList(),
     val loyaltyDiscounts: List<LoyaltyDiscount> = emptyList()
 ) {
+    /** true mientras sea el vehículo por defecto, es decir, aún sin configurar por el usuario. */
+    val isDefault: Boolean
+        get() = id == DEFAULT_VEHICLE_ID
+
     fun getApplicableDiscount(brandSlug: String, fuelType: FuelType): Double {
         val slug = brandSlug.lowercase().trim()
         val match = loyaltyDiscounts.find { rule ->

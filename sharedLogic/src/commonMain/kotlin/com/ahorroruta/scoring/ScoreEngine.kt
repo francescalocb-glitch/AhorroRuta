@@ -16,7 +16,9 @@ class ScoreEngine(
         val leg: StationLeg,
         val detourKm: Double,
         /** Km a lo largo de la ruta desde la posición ACTUAL del vehículo hasta el punto más cercano a la gasolinera. */
-        val distanceAlongRouteKm: Double = 0.0
+        val distanceAlongRouteKm: Double = 0.0,
+        /** Radio máximo de desvío admitido. Por defecto el de su tramo (leg); en modo "cercanas" es el radio del usuario. */
+        val maxRadiusKm: Double = leg.maxRadiusKm
     )
 
     fun calculateScores(
@@ -31,7 +33,7 @@ class ScoreEngine(
         val filtered = candidates.filter { candidate ->
             val pumpPrice = candidate.station.prices[activeFuel]
             val notExcluded = !vehicle.excludedBrands.any { it.equals(candidate.station.brandSlug, ignoreCase = true) }
-            val withinDetour = candidate.detourKm <= candidate.leg.maxRadiusKm
+            val withinDetour = candidate.detourKm <= candidate.maxRadiusKm
             pumpPrice != null && pumpPrice > 0.0 && notExcluded && withinDetour
         }
 
@@ -64,7 +66,7 @@ class ScoreEngine(
             val brandScore = if (isPreferred) 1.0 else 0.5
 
             // 4. Detour Score
-            val detourScore = (1.0 - (candidate.detourKm / candidate.leg.maxRadiusKm)).coerceIn(0.0, 1.0)
+            val detourScore = (1.0 - (candidate.detourKm / candidate.maxRadiusKm)).coerceIn(0.0, 1.0)
 
             // 5. Total Score
             val totalScore = wPrice * priceScore + wBrand * brandScore + wDetour * detourScore

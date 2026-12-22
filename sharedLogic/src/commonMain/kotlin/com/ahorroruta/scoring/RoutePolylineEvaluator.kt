@@ -270,7 +270,10 @@ object RoutePolylineEvaluator {
                     station = station,
                     leg = StationLeg.ORIGIN,
                     detourKm = (distanceKm * 10.0).toInt() / 10.0,
-                    distanceAlongRouteKm = 0.0
+                    distanceAlongRouteKm = 0.0,
+                    // El radio del usuario manda: sin esto ScoreEngine descartaba todo lo que
+                    // superase los 3 km del tramo ORIGIN, aunque el radio fuese de 5 a 50 km.
+                    maxRadiusKm = radiusKm
                 )
             }
         }

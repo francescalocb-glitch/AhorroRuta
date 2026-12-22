@@ -5,13 +5,21 @@ import android.content.Context
 import android.location.LocationManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -19,22 +27,31 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import com.ahorroruta.api.ApiMetaDto
 import com.ahorroruta.api.GasolineRepository
 import com.ahorroruta.api.RoutesApiClient
 import com.ahorroruta.autonomy.TripAlertStateMachine
 import com.ahorroruta.model.CityLocation
+import com.ahorroruta.model.DEFAULT_VEHICLE_ID
 import com.ahorroruta.model.FuelType
 import com.ahorroruta.model.Vehicle
 import com.ahorroruta.scoring.RoutePolylineEvaluator
 import com.ahorroruta.scoring.ScoreEngine
 import com.example.ahorroruta.storage.LocalFileStorage
+import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
 import com.google.android.gms.maps.model.LatLng
+import com.google.android.gms.tasks.CancellationTokenSource
 import com.google.maps.android.PolyUtil
 import kotlin.coroutines.cancellation.CancellationException
+
+private enum class LocationState { PENDING, AVAILABLE, UNAVAILABLE }
 
 @SuppressLint("MissingPermission")
 @Composable
@@ -46,43 +63,42 @@ fun MainAppScreen(
     val gasolineRepository = remember { GasolineRepository() }
 
     var currentDeviceLocation by remember { mutableStateOf<LatLng?>(null) }
+    var locationState by remember { mutableStateOf(LocationState.PENDING) }
+    var hasLocationPermission by remember { mutableStateOf(false) }
 
     val fusedLocationClient = remember {
         LocationServices.getFusedLocationProviderClient(context)
     }
 
+    // Única fuente de ubicación de la app: la comparten el mapa y las consultas de gasolineras.
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
         val granted = permissions[android.Manifest.permission.ACCESS_FINE_LOCATION] == true ||
                 permissions[android.Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        if (granted) {
-            try {
-                fusedLocationClient.lastLocation.addOnSuccessListener { location ->
-                    if (location != null) {
-                        currentDeviceLocation = LatLng(location.latitude, location.longitude)
-                    }
-                }
-            } catch (_: Exception) {
-                try {
-                    val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-                    val lastLoc = locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                        ?: locationManager?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-                    if (lastLoc != null) {
-                        currentDeviceLocation = LatLng(lastLoc.latitude, lastLoc.longitude)
-                    }
-                } catch (_: Exception) {}
+        hasLocationPermission = granted
+        if (!granted) {
+            locationState = if (currentDeviceLocation != null) LocationState.AVAILABLE else LocationState.UNAVAILABLE
+        } else {
+            if (currentDeviceLocation == null) locationState = LocationState.PENDING
+            requestDeviceLocation(context, fusedLocationClient) { location ->
+                if (location != null) currentDeviceLocation = location
+                locationState = if (currentDeviceLocation != null) LocationState.AVAILABLE else LocationState.UNAVAILABLE
             }
         }
     }
 
-    LaunchedEffect(Unit) {
+    val requestLocationPermission: () -> Unit = {
         permissionLauncher.launch(
             arrayOf(
                 android.Manifest.permission.ACCESS_FINE_LOCATION,
                 android.Manifest.permission.ACCESS_COARSE_LOCATION
             )
         )
+    }
+
+    LaunchedEffect(Unit) {
+        requestLocationPermission()
     }
 
     // Default tab = 0 (MapHomeScreen - Mapa Principal 100%)
@@ -96,7 +112,7 @@ fun MainAppScreen(
 
     val defaultInitialVehicle = remember {
         Vehicle(
-            id = "veh_default",
+            id = DEFAULT_VEHICLE_ID,
             name = "Mi Vehículo",
             licensePlate = "",
             fuel = FuelType.GASOLINE_95,
@@ -148,12 +164,14 @@ fun MainAppScreen(
     // descarga de gasolineras esperar a la ruta definitiva en vez de consultar dos veces.
     var resolvedRouteFor by remember { mutableStateOf<Pair<LatLng?, LatLng>?>(null) }
 
-    LaunchedEffect(activeDestinationLatLng, currentDeviceLocation, mapsApiKey) {
+    LaunchedEffect(activeDestinationLatLng, currentDeviceLocation, locationState, mapsApiKey) {
         val dest = activeDestinationLatLng
         val deviceLocation = currentDeviceLocation
         // Se vacía primero para no evaluar gasolineras contra la ruta de un destino anterior.
         realRoutePoints = emptyList()
         if (dest == null) return@LaunchedEffect
+        // Se espera a saber si hay ubicación para no pedir la ruta primero desde la posición por defecto y luego otra vez.
+        if (locationState == LocationState.PENDING) return@LaunchedEffect
 
         val origin = deviceLocation ?: LatLng(40.485, -3.362)
         val encoded = routesApiClient.computeRoutePolyline(
@@ -197,8 +215,13 @@ fun MainAppScreen(
 
     // Descarga de gasolineras: con destino, a lo largo de toda la ruta (varias consultas repartidas
     // sobre la polilínea); sin destino, alrededor de la posición actual.
-    LaunchedEffect(currentDeviceLocation, activeDestinationLatLng, resolvedRouteFor, routePolylinePoints, vehicle.fuel) {
+    LaunchedEffect(currentDeviceLocation, locationState, activeDestinationLatLng, resolvedRouteFor, routePolylinePoints, vehicle.fuel) {
         val dest = activeDestinationLatLng
+
+        // Sin ubicación conocida no se consultan "gasolineras cercanas": antes se usaba Alcalá de Henares
+        // por defecto sin avisar. La app muestra un aviso con opción de reintentar.
+        if (locationState == LocationState.PENDING) return@LaunchedEffect
+        if (dest == null && currentDeviceLocation == null) return@LaunchedEffect
         val origin = currentDeviceLocation ?: LatLng(40.485, -3.362)
 
         // Con destino, se espera a que la ruta de este origen/destino esté resuelta: así no se
@@ -242,13 +265,17 @@ fun MainAppScreen(
         if (activeDestinationLatLng != null) {
             RoutePolylineEvaluator.evaluateCandidatesAlongRoute(routePolylinePoints, fetchedRealStations)
         } else {
-            val origin = currentDeviceLocation ?: LatLng(40.485, -3.362)
-            RoutePolylineEvaluator.evaluateNearbyCandidates(
-                latitude = origin.latitude,
-                longitude = origin.longitude,
-                fetchedStations = fetchedRealStations,
-                radiusKm = nearbyRadiusKm
-            )
+            val origin = currentDeviceLocation
+            if (origin == null) {
+                emptyList()
+            } else {
+                RoutePolylineEvaluator.evaluateNearbyCandidates(
+                    latitude = origin.latitude,
+                    longitude = origin.longitude,
+                    fetchedStations = fetchedRealStations,
+                    radiusKm = nearbyRadiusKm
+                )
+            }
         }
     }
 
@@ -267,8 +294,6 @@ fun MainAppScreen(
         if (activeDestinationLatLng != null) {
             scoreEngine.selectTop2CheapestPerSegment(scores, dynamicCandidates, segmentSizeKm = 20.0, topCountPerSegment = 2)
         } else {
-            // Sin destino la lista se muestra "ordenada por precio efectivo" (así lo indica la pantalla);
-            // calculateScores devuelve por puntuación total, así que se reordena aquí.
             scores.sortedBy { it.effectivePrice }
         }
     }
@@ -303,97 +328,205 @@ fun MainAppScreen(
             }
         }
     ) { paddingValues: PaddingValues ->
-        Box(modifier = Modifier.padding(paddingValues)) {
-            when (selectedTab) {
-                0 -> MapHomeScreen(
-                    vehicle = vehicle,
-                    scores = cheapestSegmentStations,
-                    tripAlertState = tripState,
-                    meta = meta,
-                    mapsApiKey = mapsApiKey,
-                    activeDestinationName = activeDestinationName,
-                    activeDestinationLatLng = activeDestinationLatLng,
-                    baseRoutePoints = realRoutePoints,
-                    onConfirmAutonomy = { km ->
-                        tripState = alertStateMachine.updateAutonomy(km)
-                    },
-                    onSelectDestinationRoute = { destinationName, latLng ->
-                        if (destinationName.isBlank() || latLng == null) {
-                            activeDestinationName = null
-                            activeDestinationLatLng = null
-                            activeSearchQuery = ""
-                        } else {
-                            activeDestinationName = destinationName
-                            activeDestinationLatLng = latLng
-                            activeSearchQuery = destinationName
-                            tripState = alertStateMachine.startTrip(35.0, vehicle.maxRangeKm)
-                        }
-                        selectedTab = 0
-                    }
+        Column(modifier = Modifier.padding(paddingValues)) {
+            // Avisos fijos: no se pueden cerrar y desaparecen cuando el problema se resuelve.
+            if (vehicle.isDefault && selectedTab != 2) {
+                NoticeBanner(
+                    text = "⚙️ Configura el vehículo en Garaje",
+                    actionLabel = "Ir al Garaje",
+                    onAction = { selectedTab = 2 }
                 )
-                1 -> RoutePlannerScreen(
-                    vehicle = vehicle,
-                    scores = cheapestSegmentStations,
-                    meta = meta,
-                    tripAlertState = tripState,
-                    initialSearchQuery = activeSearchQuery.ifBlank { activeDestinationName ?: "" },
-                    mapsApiKey = mapsApiKey,
-                    onConfirmAutonomy = { km ->
-                        tripState = alertStateMachine.updateAutonomy(km)
-                    },
-                    onDismissAlert = {
-                        tripState = alertStateMachine.suppressAlert()
-                    },
-                    onSelectCityDestination = { city ->
-                        if (city == null || city.name.isBlank()) {
-                            activeDestinationName = null
-                            activeDestinationLatLng = null
-                            activeSearchQuery = ""
-                            selectedDestinationCity = null
-                        } else {
-                            val latLng = LatLng(city.latitude, city.longitude)
-                            activeDestinationName = city.name
-                            activeDestinationLatLng = latLng
-                            activeSearchQuery = city.name
-                            selectedDestinationCity = city
-                            tripState = alertStateMachine.startTrip(35.0, vehicle.maxRangeKm)
+            }
+            if (selectedTab == 0 && activeDestinationLatLng == null) {
+                when (locationState) {
+                    LocationState.PENDING -> NoticeBanner(text = "📍 Obteniendo tu ubicación…")
+                    LocationState.UNAVAILABLE -> NoticeBanner(
+                        text = "📍 No se pudo obtener tu ubicación. Activa la ubicación y concede el permiso para ver las gasolineras cercanas.",
+                        actionLabel = "Reintentar",
+                        onAction = requestLocationPermission
+                    )
+                    LocationState.AVAILABLE -> Unit
+                }
+            }
+
+            Box(modifier = Modifier.weight(1f)) {
+                when (selectedTab) {
+                    0 -> MapHomeScreen(
+                        vehicle = vehicle,
+                        scores = cheapestSegmentStations,
+                        tripAlertState = tripState,
+                        meta = meta,
+                        mapsApiKey = mapsApiKey,
+                        activeDestinationName = activeDestinationName,
+                        activeDestinationLatLng = activeDestinationLatLng,
+                        baseRoutePoints = realRoutePoints,
+                        userLocation = currentDeviceLocation,
+                        hasLocationPermission = hasLocationPermission,
+                        nearbyRadiusKm = nearbyRadiusKm,
+                        onConfirmAutonomy = { km ->
+                            tripState = alertStateMachine.updateAutonomy(km)
+                        },
+                        onSelectDestinationRoute = { destinationName, latLng ->
+                            if (destinationName.isBlank() || latLng == null) {
+                                activeDestinationName = null
+                                activeDestinationLatLng = null
+                                activeSearchQuery = ""
+                            } else {
+                                activeDestinationName = destinationName
+                                activeDestinationLatLng = latLng
+                                activeSearchQuery = destinationName
+                                tripState = alertStateMachine.startTrip(35.0, vehicle.maxRangeKm)
+                            }
+                            selectedTab = 0
                         }
-                    }
-                )
-                2 -> GarageScreen(
-                    activeVehicle = vehicle,
-                    savedVehicles = savedVehicles,
-                    onSelectActiveVehicle = { selected ->
-                        vehicle = selected
-                        fileStorage.saveVehicles(savedVehicles, selected.name)
-                    },
-                    onSaveVehicle = { updated ->
-                        vehicle = updated
-                        val index = savedVehicles.indexOfFirst { it.id == updated.id }
-                        val updatedList = if (index >= 0) {
-                            savedVehicles.toMutableList().apply { set(index, updated) }
-                        } else {
-                            savedVehicles + updated
+                    )
+                    1 -> RoutePlannerScreen(
+                        vehicle = vehicle,
+                        scores = cheapestSegmentStations,
+                        meta = meta,
+                        tripAlertState = tripState,
+                        initialSearchQuery = activeSearchQuery.ifBlank { activeDestinationName ?: "" },
+                        mapsApiKey = mapsApiKey,
+                        onUserPrefsChanged = { userPrefs = it },
+                        onConfirmAutonomy = { km ->
+                            tripState = alertStateMachine.updateAutonomy(km)
+                        },
+                        onDismissAlert = {
+                            tripState = alertStateMachine.suppressAlert()
+                        },
+                        onSelectCityDestination = { city ->
+                            if (city == null || city.name.isBlank()) {
+                                activeDestinationName = null
+                                activeDestinationLatLng = null
+                                activeSearchQuery = ""
+                                selectedDestinationCity = null
+                            } else {
+                                val latLng = LatLng(city.latitude, city.longitude)
+                                activeDestinationName = city.name
+                                activeDestinationLatLng = latLng
+                                activeSearchQuery = city.name
+                                selectedDestinationCity = city
+                                tripState = alertStateMachine.startTrip(35.0, vehicle.maxRangeKm)
+                            }
                         }
-                        savedVehicles = updatedList
-                        fileStorage.saveVehicles(updatedList, updated.name)
-                    },
-                    onDeleteVehicle = { toDelete ->
-                        val updatedList = savedVehicles.filter { it.id != toDelete.id }
-                        savedVehicles = updatedList
-                        if (vehicle.id == toDelete.id && updatedList.isNotEmpty()) {
-                            vehicle = updatedList.first()
+                    )
+                    2 -> GarageScreen(
+                        activeVehicle = vehicle,
+                        savedVehicles = savedVehicles,
+                        onSelectActiveVehicle = { selected ->
+                            vehicle = selected
+                            fileStorage.saveVehicles(savedVehicles, selected.name)
+                        },
+                        onSaveVehicle = { updated ->
+                            val saved = if (updated.isDefault) {
+                                updated.copy(id = "veh_" + java.util.UUID.randomUUID().toString().take(8))
+                            } else {
+                                updated
+                            }
+                            vehicle = saved
+                            val index = savedVehicles.indexOfFirst { it.id == updated.id }
+                            val updatedList = if (index >= 0) {
+                                savedVehicles.toMutableList().apply { set(index, saved) }
+                            } else {
+                                savedVehicles + saved
+                            }
+                            savedVehicles = updatedList
+                            fileStorage.saveVehicles(updatedList, saved.name)
+                        },
+                        onDeleteVehicle = { toDelete ->
+                            val updatedList = savedVehicles.filter { it.id != toDelete.id }
+                            if (updatedList.isEmpty()) {
+                                savedVehicles = listOf(defaultInitialVehicle)
+                                vehicle = defaultInitialVehicle
+                                fileStorage.saveVehicles(savedVehicles, vehicle.name)
+                            } else {
+                                savedVehicles = updatedList
+                                if (vehicle.id == toDelete.id) {
+                                    vehicle = updatedList.first()
+                                }
+                                fileStorage.saveVehicles(updatedList, vehicle.name)
+                            }
                         }
-                        fileStorage.saveVehicles(updatedList, vehicle.name)
-                    }
-                )
-                3 -> LoyaltyScreen(
-                    vehicle = vehicle,
-                    onVehicleUpdated = { updatedVehicle ->
-                        vehicle = updatedVehicle
-                        fileStorage.saveDiscounts(updatedVehicle.loyaltyDiscounts)
-                    }
-                )
+                    )
+                    3 -> LoyaltyScreen(
+                        vehicle = vehicle,
+                        onVehicleUpdated = { updatedVehicle ->
+                            vehicle = updatedVehicle
+                            fileStorage.saveDiscounts(updatedVehicle.loyaltyDiscounts)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@SuppressLint("MissingPermission")
+private fun requestDeviceLocation(
+    context: Context,
+    client: FusedLocationProviderClient,
+    onResult: (LatLng?) -> Unit
+) {
+    fun systemFallback() {
+        val last = try {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            lm?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                ?: lm?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+        } catch (_: SecurityException) {
+            null
+        }
+        onResult(last?.let { LatLng(it.latitude, it.longitude) })
+    }
+
+    fun lastKnown() {
+        client.lastLocation
+            .addOnSuccessListener { loc ->
+                if (loc != null) onResult(LatLng(loc.latitude, loc.longitude)) else systemFallback()
+            }
+            .addOnFailureListener { systemFallback() }
+    }
+
+    try {
+        client.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, CancellationTokenSource().token)
+            .addOnSuccessListener { loc ->
+                if (loc != null) onResult(LatLng(loc.latitude, loc.longitude)) else lastKnown()
+            }
+            .addOnFailureListener { lastKnown() }
+    } catch (_: SecurityException) {
+        onResult(null)
+    }
+}
+
+@Composable
+private fun NoticeBanner(
+    text: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+            contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold
+            )
+            if (actionLabel != null && onAction != null) {
+                TextButton(onClick = onAction) { Text(actionLabel) }
             }
         }
     }

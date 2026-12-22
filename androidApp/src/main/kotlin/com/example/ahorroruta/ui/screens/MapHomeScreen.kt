@@ -1,11 +1,6 @@
 package com.example.ahorroruta.ui.screens
 
-import android.Manifest
 import android.annotation.SuppressLint
-import android.content.Context
-import android.location.LocationManager
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -41,7 +36,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -61,7 +55,6 @@ import com.ahorroruta.model.Vehicle
 import com.ahorroruta.util.formatPrice
 import com.example.ahorroruta.places.PlacePredictionItem
 import com.example.ahorroruta.places.PlacesAutocompleteManager
-import com.example.ahorroruta.storage.LocalFileStorage
 import com.example.ahorroruta.ui.map.GoogleMapViewComponent
 import com.google.android.gms.maps.model.LatLng
 import com.google.maps.android.PolyUtil
@@ -78,19 +71,17 @@ fun MapHomeScreen(
     activeDestinationName: String? = null,
     activeDestinationLatLng: LatLng? = null,
     baseRoutePoints: List<LatLng> = emptyList(),
+    userLocation: LatLng? = null,
+    hasLocationPermission: Boolean = false,
+    nearbyRadiusKm: Double = 5.0,
     onConfirmAutonomy: (Double) -> Unit,
     onSelectDestinationRoute: (String, LatLng?) -> Unit
 ) {
     val context = LocalContext.current
-    val fileStorage = remember { LocalFileStorage(context) }
-    val userPrefs = remember { fileStorage.loadUserPreferences() }
-    val nearbyRadiusKm = userPrefs.gasolineras_cercanas.coerceIn(1.0, 50.0)
-
     val placesManager = remember(mapsApiKey) { PlacesAutocompleteManager(context, mapsApiKey) }
     val routesApiClient = remember { RoutesApiClient() }
     val geocodingService = remember { CityGeocodingService() }
 
-    var hasLocationPermission by remember { mutableStateOf(false) }
     var destinationInput by remember(activeDestinationName) { mutableStateOf(activeDestinationName ?: "") }
     var destinationName by remember(activeDestinationName) { mutableStateOf(activeDestinationName) }
     var destinationLatLng by remember(activeDestinationLatLng) { mutableStateOf(activeDestinationLatLng) }
@@ -102,8 +93,8 @@ fun MapHomeScreen(
     var isSearchCardMinimized by remember { mutableStateOf(true) }
     var isStationsCardMinimized by remember { mutableStateOf(true) }
 
-    var userCurrentLat by remember { mutableDoubleStateOf(40.485) }
-    var userCurrentLng by remember { mutableDoubleStateOf(-3.362) }
+    val userCurrentLat = userLocation?.latitude ?: 40.485
+    val userCurrentLng = userLocation?.longitude ?: -3.362
 
     var selectedStopStation by remember { mutableStateOf<StationScore?>(null) }
 
@@ -113,34 +104,6 @@ fun MapHomeScreen(
     var showAutonomyDialog by remember { mutableStateOf(false) }
     var inputAutonomyText by remember(tripAlertState?.effectiveRemainingKm) {
         mutableStateOf((tripAlertState?.effectiveRemainingKm ?: vehicle.maxRangeKm).toString())
-    }
-
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val granted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-                permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        hasLocationPermission = granted
-        if (granted) {
-            try {
-                val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-                val lastLoc = locationManager?.getLastKnownLocation(LocationManager.GPS_PROVIDER)
-                    ?: locationManager?.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
-                if (lastLoc != null) {
-                    userCurrentLat = lastLoc.latitude
-                    userCurrentLng = lastLoc.longitude
-                }
-            } catch (_: Exception) {}
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        permissionLauncher.launch(
-            arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            )
-        )
     }
 
     // Real-time Autocomplete Predictions Search (300 ms debounce)
@@ -633,7 +596,7 @@ fun MapHomeScreen(
                                                 }
                                             }
                                             Text(
-                                                "Precio: ${item.effectivePrice.formatPrice()} (Surtidor: ${item.pumpPrice.formatPrice()}) | Desvío: ${item.detourKm} km",
+                                                "Precio: ${item.effectivePrice.formatPrice()} (Surtidor: ${item.pumpPrice.formatPrice()}) | ${if (destinationName != null) "Desvío:" else "A"} ${item.detourKm} km",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.secondary
                                             )

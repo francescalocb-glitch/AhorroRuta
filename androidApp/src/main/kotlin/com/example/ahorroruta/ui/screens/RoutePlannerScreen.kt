@@ -59,7 +59,8 @@ fun RoutePlannerScreen(
     mapsApiKey: String = "",
     onConfirmAutonomy: (Double) -> Unit,
     onDismissAlert: () -> Unit,
-    onSelectCityDestination: (CityLocation?) -> Unit = {}
+    onSelectCityDestination: (CityLocation?) -> Unit = {},
+    onUserPrefsChanged: (UserPreferencesDto) -> Unit = {}
 ) {
     val context = LocalContext.current
     val fileStorage = remember { LocalFileStorage(context) }
@@ -133,6 +134,7 @@ fun RoutePlannerScreen(
                             val updatedPrefs = UserPreferencesDto(gasolineras_cercanas = kmVal)
                             userPrefs = updatedPrefs
                             fileStorage.saveUserPreferences(updatedPrefs)
+                            onUserPrefsChanged(updatedPrefs)
                         },
                         modifier = Modifier.align(Alignment.End)
                     ) {
