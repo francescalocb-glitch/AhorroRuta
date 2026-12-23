@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="hosts_allowlist_sample">
+        <!-- Añade aquí los firmantes/hosts oficiales según la guía de Car App Library -->
+    </string-array>
+</resources>
