@@ -1,6 +1,7 @@
 package com.ahorroruta.autonomy
 
 import com.ahorroruta.model.StationScore
+import com.ahorroruta.util.SpeechText
 import com.ahorroruta.util.formatPrice
 import kotlin.math.roundToInt
 
@@ -64,6 +65,12 @@ object TripAdvisor {
         return best(useful) ?: best(reachable)
     }
 
+    private fun spokenPrice(price: Double): String {
+        val cents = (price * 100).roundToInt()
+        val decimals = (cents % 100).toString().padStart(2, '0')
+        return "${cents / 100},$decimals"
+    }
+
     /** Texto del aviso. Con [spoken] se omiten emojis y símbolos para la locución. */
     fun message(a: TripAssessment, spoken: Boolean = false): String {
         val head = when (a.outlook) {
@@ -77,8 +84,14 @@ object TripAdvisor {
         if (a.outlook == ArrivalOutlook.ENOUGH) return head
         val s = a.suggestedStop
             ?: return "$head No hay ninguna gasolinera alcanzable en la ruta: busca una cuanto antes."
-        val offer = if (a.stopHasOffer) " con tu oferta de ${(s.applicableDiscount * 1000).roundToInt() / 1000.0} euros por litro" else ""
-        val price = if (spoken) "${s.effectivePrice.formatPrice().removeSuffix(" €/L")} euros por litro" else s.effectivePrice.formatPrice()
-        return "$head Te propongo repostar en ${s.station.name}, a ${s.distanceAlongRouteKm.roundToInt()} kilómetros, a $price$offer."
+        val offer = when {
+            !a.stopHasOffer -> ""
+            spoken -> " con tu oferta de ${(s.applicableDiscount * 100).roundToInt().coerceAtLeast(1)} céntimos por litro"
+            else -> " con tu oferta de ${(s.applicableDiscount * 1000).roundToInt() / 1000.0} €/L"
+        }
+        // Hablado: "1.459" se leería "mil cuatrocientos cincuenta y nueve", así que se dice con dos decimales
+        val price = if (spoken) "${spokenPrice(s.effectivePrice)} euros por litro" else s.effectivePrice.formatPrice()
+        val text = "$head Te propongo repostar en ${s.station.name}, a ${s.distanceAlongRouteKm.roundToInt()} kilómetros, a $price$offer."
+        return if (spoken) SpeechText.forSpeech(text) else text
     }
 }

@@ -17,7 +17,9 @@ interface NearbyStationsSource {
     suspend fun fetchNearbyStations(
         latitude: Double,
         longitude: Double,
-        fuelSlug: String = "gasoline_95"
+        fuelSlug: String = "gasoline_95",
+        radiusKm: Double = 5.0,
+        brandSlug: String? = null
     ): NearbyStationsResponseDto
 }
 
@@ -42,11 +44,18 @@ class GasolineApiClient(
     override suspend fun fetchNearbyStations(
         latitude: Double,
         longitude: Double,
-        fuelSlug: String
+        fuelSlug: String,
+        radiusKm: Double,
+        brandSlug: String?
     ): NearbyStationsResponseDto {
-        val response: HttpResponse = httpClient.get("$baseUrl/stations/nearby") {
+        val response: HttpResponse = httpClient.get("$baseUrl/stations/cheapest") {
             parameter("lat", latitude)
             parameter("lng", longitude)
+            parameter("radius_km", radiusKm.coerceIn(1.0, 50.0))
+            parameter("limit", 50)
+            if (brandSlug != null) {
+                parameter("brand", brandSlug)
+            }
             if (fuelSlug.isNotBlank()) {
                 parameter("fuel", fuelSlug)
             }

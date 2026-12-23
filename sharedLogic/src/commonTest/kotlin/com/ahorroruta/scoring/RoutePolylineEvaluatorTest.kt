@@ -138,4 +138,27 @@ class RoutePolylineEvaluatorTest {
         assertEquals(StationLeg.DESTINATION, candidates[1].leg)
         assertTrue(candidates[0].distanceAlongRouteKm < candidates[1].distanceAlongRouteKm)
     }
+
+    @Test
+    fun testThinRouteKeepsEndpointsAndRemovesDensePoints() {
+        // 1001 puntos separados ~11 m (0.0001° de latitud) = ~11 km de ruta
+        val dense = (0..1000).map { (40.0 + it * 0.0001) to -3.0 }
+        val thin = RoutePolylineEvaluator.thinRoute(dense, minSpacingKm = 0.5)
+
+        assertEquals(dense.first(), thin.first())
+        assertEquals(dense.last(), thin.last())
+        assertTrue(thin.size < 40, "debería quedar un punto cada ~0.5 km, quedan ${thin.size}")
+        assertEquals(
+            RoutePolylineEvaluator.routeLengthKm(dense),
+            RoutePolylineEvaluator.routeLengthKm(thin),
+            absoluteTolerance = 0.01
+        )
+    }
+
+    @Test
+    fun testThinRouteLeavesShortRoutesUntouched() {
+        val two = listOf(40.0 to -3.0, 40.001 to -3.0)
+        assertEquals(two, RoutePolylineEvaluator.thinRoute(two))
+        assertEquals(emptyList(), RoutePolylineEvaluator.thinRoute(emptyList()))
+    }
 }

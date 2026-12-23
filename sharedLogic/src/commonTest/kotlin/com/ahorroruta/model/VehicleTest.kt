@@ -20,4 +20,22 @@ class VehicleTest {
         assertEquals("veh_default", DEFAULT_VEHICLE_ID)
         assertEquals(DEFAULT_VEHICLE_ID, Vehicle().id)
     }
+
+    @Test
+    fun testOfferBrandSlugsNormalizeFilterByFuelAndLimitToThree() {
+        val v = Vehicle(
+            fuel = FuelType.GASOLINE_95,
+            loyaltyDiscounts = listOf(
+                LoyaltyDiscount("Repsol", emptyList(), 0.05),
+                LoyaltyDiscount("el corte ingles", emptyList(), 0.03),
+                LoyaltyDiscount("shell", listOf(FuelType.DIESEL), 0.04),   // otro combustible: no cuenta
+                LoyaltyDiscount("cepsa", listOf(FuelType.GASOLINE_95), 0.02),
+                LoyaltyDiscount("bp", emptyList(), 0.01),
+                LoyaltyDiscount("repsol", emptyList(), 0.06)                // duplicada
+            )
+        )
+        assertEquals(listOf("repsol", "el-corte-ingles", "cepsa"), v.offerBrandSlugs())
+        assertEquals(0.05, v.getApplicableDiscount("REPSOL", FuelType.GASOLINE_95), 1e-9)
+        assertEquals(0.03, v.getApplicableDiscount("el_corte_ingles", FuelType.GASOLINE_95), 1e-9)
+    }
 }

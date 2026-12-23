@@ -8,6 +8,7 @@ import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.http.isSuccess
 import kotlinx.serialization.Serializable
+import kotlin.coroutines.cancellation.CancellationException
 
 @Serializable
 data class RouteLatLngDto(
@@ -80,6 +81,9 @@ class RoutesApiClient(
                 val dto: ComputeRoutesResponseDto = response.body()
                 dto.routes.firstOrNull()?.polyline?.encodedPolyline
             } else null
+        } catch (e: CancellationException) {
+            // Cancelar la corrutina (p. ej. al cambiar de destino) no es un fallo de red: debe propagarse.
+            throw e
         } catch (_: Exception) {
             null
         }

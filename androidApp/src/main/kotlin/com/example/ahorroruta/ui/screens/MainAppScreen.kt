@@ -27,6 +27,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -234,10 +235,18 @@ fun MainAppScreen(
     var stationsReadyFor by remember { mutableStateOf<LatLng?>(null) }
     var announcedFor by remember { mutableStateOf<LatLng?>(null) }
     var voiceEnabled by remember { mutableStateOf(true) }
-    var lastRerouteAtMs by remember { mutableStateOf(0L) }
+    var lastRerouteAtMs by remember { mutableLongStateOf(0L) }
     val odometer = remember { DriveOdometer() }
     val offRouteDetector = remember { OffRouteDetector() }
 
+    // Avisos que el usuario ya ha leído y cerrado (solo durante esta sesión). El de autonomía guarda
+    // el destino y el resultado cerrados: si cambia el resultado (p. ej. ya no llega), vuelve a salir.
+    var dismissedNotices by remember { mutableStateOf(setOf<String>()) }
+    var dismissedAssessment by remember { mutableStateOf<String?>(null) }
+    val dismiss: (String) -> Unit = { key -> dismissedNotices = dismissedNotices + key }
+
+    // Caso 3: al quitar la ruta se descartan las gasolineras descargadas a lo largo de ella (y la
+    // ruta resuelta), para que la lista de "cercanas" nunca se calcule con datos del corredor anterior.
     var hadDestination by remember { mutableStateOf(false) }
     LaunchedEffect(activeDestinationLatLng) {
         if (activeDestinationLatLng != null) {
@@ -253,9 +262,13 @@ fun MainAppScreen(
         }
     }
 
+    // El radio solo condiciona la descarga cuando no hay ruta: con ruta, cambiarlo no debe volver a
+    // descargar todo el recorrido (son muchas consultas y la API limita 20 cada 10 s).
+    val nearbyFetchKey: Double? = if (activeDestinationLatLng == null) nearbyRadiusKm else null
+
     // Descarga de gasolineras: con destino, a lo largo de toda la ruta (varias consultas repartidas
     // sobre la polilínea); sin destino, alrededor de la posición actual.
-    LaunchedEffect(currentDeviceLocation, locationState, activeDestinationLatLng, resolvedRouteFor, routePolylinePoints, vehicle.fuel) {
+    LaunchedEffect(currentDeviceLocation, locationState, activeDestinationLatLng, resolvedRouteFor, routePolylinePoints, vehicle.fuel, vehicle.loyaltyDiscounts, nearbyFetchKey) {
         val dest = activeDestinationLatLng
 
         // Sin ubicación conocida no se consultan "gasolineras cercanas": antes se usaba Alcalá de Henares
@@ -270,13 +283,19 @@ fun MainAppScreen(
 
         try {
             val result = if (dest != null && routePolylinePoints.size >= 2) {
-                gasolineRepository.getStationsAlongRoute(routePolylinePoints, vehicle.fuel)
+                gasolineRepository.getStationsAlongRoute(
+                    routePolylinePoints,
+                    vehicle.fuel,
+                    offerBrands = vehicle.offerBrandSlugs()
+                )
             } else {
                 gasolineRepository.getNearbyStations(
                     latitude = origin.latitude,
                     longitude = origin.longitude,
                     fuel = vehicle.fuel,
-                    forceRefresh = true
+                    forceRefresh = true,
+                    radiusKm = nearbyRadiusKm,
+                    offerBrands = vehicle.offerBrandSlugs()
                 )
             }
 
@@ -286,7 +305,7 @@ fun MainAppScreen(
             fileStorage.saveGasStationsCache(result)
             dataWarning = when {
                 result.isStale -> "⚠️ Sin respuesta de la API: los precios pueden estar desactualizados"
-                result.failedQueries > 0 -> "⚠️ Fallaron algunas consultas: puede haber tramos sin gasolineras"
+                result.failedQueries > 0 -> "⚠️ Fallaron algunas consultas: pueden faltar gasolineras"
                 else -> null
             }
         } catch (e: CancellationException) {
@@ -294,10 +313,11 @@ fun MainAppScreen(
         } catch (_: Exception) {
             // Fallback to disk cache if network fails
             dataWarning = "⚠️ No se pudieron actualizar las gasolineras: los datos pueden estar desactualizados"
-            fileStorage.loadGasStationsCache()?.let { diskCache ->
+            // Solo se reutiliza la caché si es del combustible actual: si no, los precios no corresponden.
+            fileStorage.loadGasStationsCache()?.takeIf { it.fuelSlug == vehicle.fuel.slug }?.let { diskCache ->
                 fetchedRealStations = diskCache.stations
                 meta = diskCache.meta
-            }
+            } ?: run { fetchedRealStations = emptyList() }
         }
     }
 
@@ -389,14 +409,15 @@ fun MainAppScreen(
     var tts by remember { mutableStateOf<TextToSpeech?>(null) }
     DisposableEffect(Unit) {
         var engine: TextToSpeech? = null
-        engine = TextToSpeech(context) { status ->
+        val ttsEngine = TextToSpeech(context) { status ->
             if (status == TextToSpeech.SUCCESS) {
-                engine?.language = Locale("es", "ES")
+                engine?.language = Locale.forLanguageTag("es-ES")
                 tts = engine
             }
         }
+        engine = ttsEngine
         onDispose {
-            engine?.shutdown()
+            ttsEngine.shutdown()
             tts = null
         }
     }
@@ -488,39 +509,53 @@ fun MainAppScreen(
         }
     ) { paddingValues: PaddingValues ->
         Column(modifier = Modifier.padding(paddingValues)) {
-            // Avisos fijos: no se pueden cerrar y desaparecen cuando el problema se resuelve.
-            if (vehicle.isDefault && selectedTab != 2) {
+            // Todos los avisos se pueden cerrar con "Cerrar". Los de estado (garaje, ubicación, ruta)
+            // vuelven a salir en otra sesión si el problema sigue; los de datos, si vuelven a producirse.
+            if (vehicle.isDefault && selectedTab != 2 && "garage" !in dismissedNotices) {
                 NoticeBanner(
                     text = "⚙️ Configura el vehículo en Garaje",
                     actionLabel = "Ir al Garaje",
-                    onAction = { selectedTab = 2 }
+                    onAction = { selectedTab = 2 },
+                    onDismiss = { dismiss("garage") }
                 )
             }
-            if (selectedTab == 0 && activeDestinationLatLng == null) {
+            if (selectedTab == 0 && activeDestinationLatLng == null && "loc-$locationState" !in dismissedNotices) {
                 when (locationState) {
-                    LocationState.PENDING -> NoticeBanner(text = "📍 Obteniendo tu ubicación…")
+                    LocationState.PENDING -> NoticeBanner(
+                        text = "📍 Obteniendo tu ubicación…",
+                        onDismiss = { dismiss("loc-$locationState") }
+                    )
                     LocationState.UNAVAILABLE -> NoticeBanner(
                         text = "📍 No se pudo obtener tu ubicación. Activa la ubicación y concede el permiso para ver las gasolineras cercanas.",
                         actionLabel = "Reintentar",
-                        onAction = requestLocationPermission
+                        onAction = requestLocationPermission,
+                        onDismiss = { dismiss("loc-$locationState") }
                     )
                     LocationState.AVAILABLE -> Unit
                 }
             }
 
             if (selectedTab <= 1) {
-                dataWarning?.let { NoticeBanner(text = it) }
-                assessment?.let { a ->
+                dataWarning?.let { NoticeBanner(text = it, onDismiss = { dataWarning = null }) }
+                val assessmentKey = "$activeDestinationLatLng|${assessment?.outlook}"
+                assessment?.takeIf { dismissedAssessment != assessmentKey }?.let { a ->
                     NoticeBanner(
                         text = "🏁 ${a.routeRemainingKm.toInt()} km al destino · ⛽ ${a.remainingRangeKm.toInt()} km de autonomía\n" +
                             TripAdvisor.message(a),
                         actionLabel = if (voiceEnabled) "🔊" else "🔇",
-                        onAction = { voiceEnabled = !voiceEnabled }
+                        onAction = { voiceEnabled = !voiceEnabled },
+                        onDismiss = {
+                            dismissedAssessment = assessmentKey
+                            tts?.stop() // si se está locutando, se calla
+                        }
                     )
                 }
                 val dest = activeDestinationLatLng
-                if (dest != null && resolvedRouteFor == (currentDeviceLocation to dest) && realRoutePoints.size < 2) {
-                    NoticeBanner(text = "⚠️ No se pudo calcular la ruta por carretera: se usa una línea recta y los resultados no son fiables")
+                if (dest != null && resolvedRouteFor == (currentDeviceLocation to dest) && realRoutePoints.size < 2 && "route-$dest" !in dismissedNotices) {
+                    NoticeBanner(
+                        text = "⚠️ No se pudo calcular la ruta por carretera: se usa una línea recta y los resultados no son fiables",
+                        onDismiss = { dismiss("route-$dest") }
+                    )
                 }
             }
 
@@ -542,6 +577,7 @@ fun MainAppScreen(
                         onConfirmAutonomy = { km ->
                             tripState = alertStateMachine.updateAutonomy(km)
                             announcedFor = null
+                            dismissedAssessment = null
                         },
                         onSelectDestinationRoute = { destinationName, latLng ->
                             if (destinationName.isBlank() || latLng == null) {
@@ -569,6 +605,7 @@ fun MainAppScreen(
                         onConfirmAutonomy = { km ->
                             tripState = alertStateMachine.updateAutonomy(km)
                             announcedFor = null
+                            dismissedAssessment = null
                         },
                         onDismissAlert = {
                             tripState = alertStateMachine.suppressAlert()
@@ -593,7 +630,7 @@ fun MainAppScreen(
                         activeVehicle = vehicle,
                         savedVehicles = savedVehicles,
                         onSelectActiveVehicle = { selected ->
-                            vehicle = selected
+                            vehicle = selected.copy(loyaltyDiscounts = vehicle.loyaltyDiscounts)
                             fileStorage.saveVehicles(savedVehicles, selected.name)
                         },
                         onSaveVehicle = { updated ->
@@ -616,12 +653,12 @@ fun MainAppScreen(
                             val updatedList = savedVehicles.filter { it.id != toDelete.id }
                             if (updatedList.isEmpty()) {
                                 savedVehicles = listOf(defaultInitialVehicle)
-                                vehicle = defaultInitialVehicle
+                                vehicle = defaultInitialVehicle.copy(loyaltyDiscounts = vehicle.loyaltyDiscounts)
                                 fileStorage.saveVehicles(savedVehicles, vehicle.name)
                             } else {
                                 savedVehicles = updatedList
                                 if (vehicle.id == toDelete.id) {
-                                    vehicle = updatedList.first()
+                                    vehicle = updatedList.first().copy(loyaltyDiscounts = vehicle.loyaltyDiscounts)
                                 }
                                 fileStorage.saveVehicles(updatedList, vehicle.name)
                             }
@@ -680,7 +717,8 @@ private fun requestDeviceLocation(
 private fun NoticeBanner(
     text: String,
     actionLabel: String? = null,
-    onAction: (() -> Unit)? = null
+    onAction: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null
 ) {
     Card(
         colors = CardDefaults.cardColors(
@@ -704,8 +742,13 @@ private fun NoticeBanner(
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Bold
             )
-            if (actionLabel != null && onAction != null) {
-                TextButton(onClick = onAction) { Text(actionLabel) }
+            Column(horizontalAlignment = Alignment.End) {
+                if (actionLabel != null && onAction != null) {
+                    TextButton(onClick = onAction) { Text(actionLabel) }
+                }
+                if (onDismiss != null) {
+                    TextButton(onClick = onDismiss) { Text("Cerrar") }
+                }
             }
         }
     }

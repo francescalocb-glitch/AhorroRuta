@@ -6,6 +6,7 @@ import com.ahorroruta.scoring.RoutePolylineEvaluator
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -30,10 +31,13 @@ class GasolineRepository(
     initialCache: CachedStationsResult? = null
 ) {
     companion object {
-        /** Separación máxima entre consultas a lo largo de la ruta (km). Ajustar al radio real de la API. */
-        const val DEFAULT_ROUTE_QUERY_INTERVAL_KM = 30.0
-        const val DEFAULT_MAX_ROUTE_QUERIES = 12
+        /** Separación entre consultas a lo largo de la ruta (km); el radio se calcula para cubrirla. */
+        const val DEFAULT_ROUTE_QUERY_INTERVAL_KM = 20.0
+        const val DEFAULT_MAX_ROUTE_QUERIES = 16
         private const val MAX_CONCURRENT_QUERIES = 4
+        // La API admite 20 peticiones cada 10 segundos: se envían en tandas
+        private const val QUERIES_PER_BATCH = 18
+        private const val BATCH_PAUSE_MS = 10_000L
     }
 
     private val cacheMutex = Mutex()
@@ -52,7 +56,9 @@ class GasolineRepository(
         latitude: Double,
         longitude: Double,
         fuel: FuelType = FuelType.GASOLINE_95,
-        forceRefresh: Boolean = false
+        forceRefresh: Boolean = false,
+        radiusKm: Double = 5.0,
+        offerBrands: List<String> = emptyList()
     ): CachedStationsResult {
         val now = Clock.System.now().epochSeconds
         val currentCache = cacheMutex.withLock { cachedResult }
@@ -65,13 +71,18 @@ class GasolineRepository(
         }
 
         return try {
-            val response = apiClient.fetchNearbyStations(latitude, longitude, fuel.slug)
-            val domainStations = response.data.stations.map { it.toDomain(fuel) }
+            val response = apiClient.fetchNearbyStations(latitude, longitude, fuel.slug, radiusKm, null)
+            // Las marcas con oferta se piden aparte: pueden no estar entre las 50 más baratas en surtidor
+            val offers = fetchAll(offerBrands.map { Query(latitude, longitude, radiusKm, it) }, fuel)
+            val domainStations = (listOf(response) + offers.mapNotNull { it.getOrNull() })
+                .flatMap { r -> r.data.stations.map { it.toDomain(fuel) } }
+                .distinctBy { it.id }
             val newResult = CachedStationsResult(
                 meta = response.meta,
                 stations = domainStations,
                 isStale = false,
                 fetchedAtEpochSeconds = now,
+                failedQueries = offers.count { it.isRealFailure() },
                 fuelSlug = fuel.slug
             )
             cacheMutex.withLock { cachedResult = newResult }
@@ -103,7 +114,8 @@ class GasolineRepository(
         routePoints: List<Pair<Double, Double>>,
         fuel: FuelType = FuelType.GASOLINE_95,
         queryIntervalKm: Double = DEFAULT_ROUTE_QUERY_INTERVAL_KM,
-        maxQueries: Int = DEFAULT_MAX_ROUTE_QUERIES
+        maxQueries: Int = DEFAULT_MAX_ROUTE_QUERIES,
+        offerBrands: List<String> = emptyList()
     ): CachedStationsResult {
         require(routePoints.isNotEmpty()) { "La ruta no puede estar vacía" }
 
@@ -111,27 +123,22 @@ class GasolineRepository(
         val currentCache = cacheMutex.withLock { cachedResult }
         val queryPoints = RoutePolylineEvaluator.samplePointsEvery(routePoints, queryIntervalKm, maxQueries)
 
-        val semaphore = Semaphore(MAX_CONCURRENT_QUERIES)
-        val outcomes: List<Result<NearbyStationsResponseDto>> = coroutineScope {
-            queryPoints.map { point ->
-                val lat = point.first
-                val lng = point.second
-                async {
-                    semaphore.withPermit {
-                        try {
-                            Result.success(apiClient.fetchNearbyStations(lat, lng, fuel.slug))
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            Result.failure(e)
-                        }
-                    }
-                }
-            }.awaitAll()
+        // Radio suficiente para que las consultas consecutivas se solapen
+        val spacingKm = if (queryPoints.size > 1) {
+            RoutePolylineEvaluator.routeLengthKm(routePoints) / (queryPoints.size - 1)
+        } else {
+            0.0
         }
+        val radiusKm = (spacingKm / 2 + 1.0).coerceIn(5.0, 50.0)
+
+        val general = queryPoints.map { Query(it.first, it.second, radiusKm, null) }
+        val byBrand = offerBrands.flatMap { brand -> general.map { it.copy(brand = brand) } }
+        val all = fetchAll(general + byBrand, fuel)
+        val outcomes = all.take(general.size)
+        val offers = all.drop(general.size)
 
         val responses = outcomes.mapNotNull { it.getOrNull() }
-        val failed = outcomes.size - responses.size
+        val failed = outcomes.size - responses.size + offers.count { it.isRealFailure() }
 
         if (responses.isEmpty()) {
             return cacheMutex.withLock {
@@ -145,7 +152,7 @@ class GasolineRepository(
             }
         }
 
-        val stations = responses
+        val stations = (responses + offers.mapNotNull { it.getOrNull() })
             .flatMap { response -> response.data.stations.map { it.toDomain(fuel) } }
             .distinctBy { it.id }
 
@@ -159,5 +166,37 @@ class GasolineRepository(
         )
         cacheMutex.withLock { cachedResult = result }
         return result
+    }
+
+    private data class Query(val latitude: Double, val longitude: Double, val radiusKm: Double, val brand: String?)
+
+    private suspend fun fetchAll(queries: List<Query>, fuel: FuelType): List<Result<NearbyStationsResponseDto>> {
+        val semaphore = Semaphore(MAX_CONCURRENT_QUERIES)
+        return queries.chunked(QUERIES_PER_BATCH).flatMapIndexed { index, batch ->
+            if (index > 0) delay(BATCH_PAUSE_MS)
+            coroutineScope {
+                batch.map { q ->
+                    async {
+                        semaphore.withPermit {
+                            try {
+                                Result.success(
+                                    apiClient.fetchNearbyStations(q.latitude, q.longitude, fuel.slug, q.radiusKm, q.brand)
+                                )
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Result.failure<NearbyStationsResponseDto>(e)
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+    }
+
+    /** Una marca que la API no conoce (400/404) no cuenta como fallo de conexión. */
+    private fun Result<NearbyStationsResponseDto>.isRealFailure(): Boolean {
+        val error = exceptionOrNull() ?: return false
+        return !(error is ProblemDetailsException && error.httpStatusCode in listOf(400, 404))
     }
 }

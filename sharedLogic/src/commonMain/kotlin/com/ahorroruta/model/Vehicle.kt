@@ -21,10 +21,21 @@ data class Vehicle(
     val isDefault: Boolean
         get() = id == DEFAULT_VEHICLE_ID
 
+    /** Marcas con oferta para el combustible del vehículo (máximo 3, para no agotar el límite de la API). */
+    fun offerBrandSlugs(): List<String> = loyaltyDiscounts
+        .filter { it.fuels.isEmpty() || it.fuels.contains(fuel) }
+        .map { normalizeBrand(it.brandSlug) }
+        .filter { it.isNotBlank() }
+        .distinct()
+        .take(3)
+
+    private fun normalizeBrand(brand: String): String =
+        brand.lowercase().trim().replace(' ', '-').replace('_', '-')
+
     fun getApplicableDiscount(brandSlug: String, fuelType: FuelType): Double {
-        val slug = brandSlug.lowercase().trim()
+        val slug = normalizeBrand(brandSlug)
         val match = loyaltyDiscounts.find { rule ->
-            rule.brandSlug.lowercase().trim() == slug && (rule.fuels.isEmpty() || rule.fuels.contains(fuelType))
+            normalizeBrand(rule.brandSlug) == slug && (rule.fuels.isEmpty() || rule.fuels.contains(fuelType))
         }
         return match?.discountEurL ?: 0.0
     }

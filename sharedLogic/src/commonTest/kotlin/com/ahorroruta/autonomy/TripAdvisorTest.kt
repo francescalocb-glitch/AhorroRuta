@@ -68,4 +68,13 @@ class TripAdvisorTest {
         assertTrue(voz.contains("Repsol Centro"))
         assertTrue(TripAdvisor.message(a).startsWith("⚠️"))
     }
+
+    @Test fun elNombreConCarreteraSeLeeCorrectamenteYElPrecioConDecimales() {
+        val a = TripAdvisor.assess(400.0, 500.0, 600.0, 50.0, listOf(score("Repsol A-1 km. 187", 100.0, 1.459, discount = 0.05)))
+        val voz = TripAdvisor.message(a, spoken = true)
+        assertTrue(voz.contains("A-1, kilómetro 187"), voz)
+        assertTrue(voz.contains("1,41 euros por litro") || voz.contains("1,40 euros por litro"), voz)
+        assertTrue(voz.contains("5 céntimos por litro"), voz)
+        assertFalse(voz.contains("1.4"), voz)
+    }
 }
