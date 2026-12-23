@@ -52,6 +52,7 @@ import com.ahorroruta.geocoding.CityGeocodingService
 import com.ahorroruta.model.CityLocation
 import com.ahorroruta.model.StationScore
 import com.ahorroruta.model.Vehicle
+import com.ahorroruta.autonomy.RouteProgress
 import com.ahorroruta.scoring.RoutePolylineEvaluator
 import com.ahorroruta.scoring.agruparPorTramos
 import com.ahorroruta.util.formatPrice
@@ -75,6 +76,8 @@ fun MapHomeScreen(
     activeDestinationLatLng: LatLng? = null,
     baseRoutePoints: List<LatLng> = emptyList(),
     userLocation: LatLng? = null,
+    /** Posición en vivo (GPS) mientras hay ruta: mueve el icono y la cámara. No se usa para pedir rutas. */
+    liveLocation: LatLng? = null,
     hasLocationPermission: Boolean = false,
     nearbyRadiusKm: Double = 5.0,
     onConfirmAutonomy: (Double) -> Unit,
@@ -179,6 +182,25 @@ fun MapHomeScreen(
     // Single source of truth for display stations passed from MainAppScreen
     val displayStations = scores
 
+    // La ruta ya recorrida se borra del mapa: se dibuja desde la posición del usuario hasta el destino.
+    // Si está muy lejos de la ruta (se ha salido y aún se recalcula) se muestra completa.
+    val markerLocation = liveLocation ?: userLocation
+    val visibleRoute = remember(decodedRoutePoints, liveLocation) {
+        val live = liveLocation
+        if (live == null || decodedRoutePoints.size < 2) {
+            decodedRoutePoints
+        } else {
+            val fix = RouteProgress.locate(
+                decodedRoutePoints.map { it.latitude to it.longitude }, live.latitude, live.longitude
+            )
+            if (fix == null || fix.offRouteKm > 0.5) {
+                decodedRoutePoints
+            } else {
+                listOf(LatLng(fix.projectionLat, fix.projectionLng)) + decodedRoutePoints.drop(fix.segmentIndex + 1)
+            }
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
         // Main Google Maps Component
         GoogleMapViewComponent(
@@ -187,7 +209,8 @@ fun MapHomeScreen(
             centerLng = userCurrentLng,
             zoomLevel = 11.0f,
             hasLocationPermission = hasLocationPermission,
-            routePoints = decodedRoutePoints,
+            routePoints = visibleRoute,
+            userLocation = markerLocation,
             onStationClick = { tappedScore ->
                 selectedStopStation = tappedScore
             }

@@ -571,7 +571,8 @@ fun MainAppScreen(
                         activeDestinationName = activeDestinationName,
                         activeDestinationLatLng = activeDestinationLatLng,
                         baseRoutePoints = realRoutePoints,
-                        userLocation = liveLocation ?: currentDeviceLocation,
+                        userLocation = currentDeviceLocation,
+                        liveLocation = liveLocation,
                         hasLocationPermission = hasLocationPermission,
                         nearbyRadiusKm = nearbyRadiusKm,
                         onConfirmAutonomy = { km ->
