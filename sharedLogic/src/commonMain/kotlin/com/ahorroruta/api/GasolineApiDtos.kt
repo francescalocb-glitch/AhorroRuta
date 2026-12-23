@@ -68,6 +68,7 @@ data class NearbyStationsResponseDto(
 )
 
 @Serializable
+@Suppress("unused")
 data class GasStationApiDto(
     val id: String,
     val name: String,
@@ -82,10 +83,12 @@ data class GasStationApiDto(
 ) {
     fun toDomain(): GasStation {
         val domainPrices = mutableMapOf<FuelType, Double>()
-        prices.forEach { (key, price) ->
+        prices.forEach { entry ->
+            val key = entry.key
+            val price = entry.value
             FuelType.fromSlug(key)?.let { domainPrices[it] = price }
         }
-        val effectiveSlug = if (brandSlug.isNotBlank()) brandSlug else brand.lowercase().replace(" ", "_")
+        val effectiveSlug = brandSlug.ifBlank { brand.lowercase().replace(" ", "_") }
         return GasStation(
             id = id,
             name = name,
@@ -102,6 +105,7 @@ data class GasStationApiDto(
 }
 
 @Serializable
+@Suppress("unused")
 data class GasStationsResponseDto(
     val meta: ApiMetaDto = ApiMetaDto(),
     val data: List<GasStationApiDto> = emptyList()

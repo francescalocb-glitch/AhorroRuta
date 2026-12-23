@@ -3,6 +3,8 @@ package com.example.ahorroruta.ui.screens
 import android.annotation.SuppressLint
 import android.content.Context
 import android.location.LocationManager
+import android.os.Looper
+import android.speech.tts.TextToSpeech
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +23,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -35,6 +38,11 @@ import androidx.compose.ui.unit.dp
 import com.ahorroruta.api.ApiMetaDto
 import com.ahorroruta.api.GasolineRepository
 import com.ahorroruta.api.RoutesApiClient
+import com.ahorroruta.autonomy.DriveOdometer
+import com.ahorroruta.autonomy.OffRouteDetector
+import com.ahorroruta.autonomy.RouteFix
+import com.ahorroruta.autonomy.RouteProgress
+import com.ahorroruta.autonomy.TripAdvisor
 import com.ahorroruta.autonomy.TripAlertStateMachine
 import com.ahorroruta.model.CityLocation
 import com.ahorroruta.model.DEFAULT_VEHICLE_ID
@@ -44,11 +52,15 @@ import com.ahorroruta.scoring.RoutePolylineEvaluator
 import com.ahorroruta.scoring.ScoreEngine
 import com.example.ahorroruta.storage.LocalFileStorage
 import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.maps.model.LatLng
 import com.google.android.gms.tasks.CancellationTokenSource
 import com.google.maps.android.PolyUtil
+import java.util.Locale
 import kotlin.coroutines.cancellation.CancellationException
 
 private enum class LocationState { PENDING, AVAILABLE, UNAVAILABLE }
@@ -213,6 +225,34 @@ fun MainAppScreen(
         }
     }
 
+    var dataWarning by remember { mutableStateOf<String?>(null) }
+
+    // Seguimiento del viaje: posición en vivo, posición proyectada sobre la ruta (con la ruta a la que
+    // pertenece, para no mezclar rutas tras recalcular) y aviso de autonomía de este destino.
+    var liveLocation by remember { mutableStateOf<LatLng?>(null) }
+    var routeFix by remember { mutableStateOf<Pair<List<Pair<Double, Double>>, RouteFix>?>(null) }
+    var stationsReadyFor by remember { mutableStateOf<LatLng?>(null) }
+    var announcedFor by remember { mutableStateOf<LatLng?>(null) }
+    var voiceEnabled by remember { mutableStateOf(true) }
+    var lastRerouteAtMs by remember { mutableStateOf(0L) }
+    val odometer = remember { DriveOdometer() }
+    val offRouteDetector = remember { OffRouteDetector() }
+
+    var hadDestination by remember { mutableStateOf(false) }
+    LaunchedEffect(activeDestinationLatLng) {
+        if (activeDestinationLatLng != null) {
+            hadDestination = true
+        } else if (hadDestination) {
+            hadDestination = false
+            fetchedRealStations = emptyList()
+            resolvedRouteFor = null
+            dataWarning = null
+            stationsReadyFor = null
+            announcedFor = null
+            routeFix = null
+        }
+    }
+
     // Descarga de gasolineras: con destino, a lo largo de toda la ruta (varias consultas repartidas
     // sobre la polilínea); sin destino, alrededor de la posición actual.
     LaunchedEffect(currentDeviceLocation, locationState, activeDestinationLatLng, resolvedRouteFor, routePolylinePoints, vehicle.fuel) {
@@ -241,12 +281,19 @@ fun MainAppScreen(
             }
 
             fetchedRealStations = result.stations
+            if (dest != null) stationsReadyFor = dest
             meta = result.meta
             fileStorage.saveGasStationsCache(result)
+            dataWarning = when {
+                result.isStale -> "⚠️ Sin respuesta de la API: los precios pueden estar desactualizados"
+                result.failedQueries > 0 -> "⚠️ Fallaron algunas consultas: puede haber tramos sin gasolineras"
+                else -> null
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             // Fallback to disk cache if network fails
+            dataWarning = "⚠️ No se pudieron actualizar las gasolineras: los datos pueden estar desactualizados"
             fileStorage.loadGasStationsCache()?.let { diskCache ->
                 fetchedRealStations = diskCache.stations
                 meta = diskCache.meta
@@ -255,15 +302,25 @@ fun MainAppScreen(
     }
 
     // Evaluate candidate gas stations strictly along the active route polyline or surrounding area using REAL API data
+    // Parte de la ruta que queda por delante de la posición actual (toda la ruta si aún no hay seguimiento).
+    val remainingRoutePoints = remember(routePolylinePoints, routeFix) {
+        val located = routeFix
+        if (located != null && located.first === routePolylinePoints) {
+            RouteProgress.remainingRoute(routePolylinePoints, located.second)
+        } else {
+            routePolylinePoints
+        }
+    }
+
     val dynamicCandidates = remember(
-        routePolylinePoints,
+        remainingRoutePoints,
         fetchedRealStations,
         activeDestinationLatLng,
         currentDeviceLocation,
         nearbyRadiusKm
     ) {
         if (activeDestinationLatLng != null) {
-            RoutePolylineEvaluator.evaluateCandidatesAlongRoute(routePolylinePoints, fetchedRealStations)
+            RoutePolylineEvaluator.evaluateCandidatesAlongRoute(remainingRoutePoints, fetchedRealStations)
         } else {
             val origin = currentDeviceLocation
             if (origin == null) {
@@ -295,6 +352,108 @@ fun MainAppScreen(
             scoreEngine.selectTop2CheapestPerSegment(scores, dynamicCandidates, segmentSizeKm = 20.0, topCountPerSegment = 2)
         } else {
             scores.sortedBy { it.effectivePrice }
+        }
+    }
+
+    // Km que quedan hasta el destino: disminuyen a medida que se avanza por la ruta.
+    val routeTotalKm = remember(remainingRoutePoints) {
+        RoutePolylineEvaluator.routeLengthKm(remainingRoutePoints)
+    }
+
+    // Aviso de autonomía: ¿llego al destino? Si no, o si llego con 1/4 o menos, gasolinera propuesta.
+    val assessment = remember(activeDestinationLatLng, stationsReadyFor, routeTotalKm, tripState, vehicle, scores) {
+        if (activeDestinationLatLng == null || stationsReadyFor != activeDestinationLatLng || routeTotalKm <= 0.0) {
+            null
+        } else {
+            TripAdvisor.assess(
+                routeRemainingKm = routeTotalKm,
+                remainingRangeKm = tripState?.effectiveRemainingKm ?: vehicle.maxRangeKm,
+                tankRangeKm = vehicle.maxRangeKm,
+                reserveKm = vehicle.reserveKm,
+                scores = scores
+            )
+        }
+    }
+
+    // Al elegir destino: se toma la longitud real de la ruta (antes estaba fija en 35 km) conservando
+    // la autonomía que el usuario tenga en ese momento.
+    LaunchedEffect(resolvedRouteFor) {
+        val dest = activeDestinationLatLng ?: return@LaunchedEffect
+        if (resolvedRouteFor?.second != dest) return@LaunchedEffect
+        val km = RoutePolylineEvaluator.routeLengthKm(routePolylinePoints)
+        tripState = alertStateMachine.startTrip(km, tripState?.effectiveRemainingKm ?: vehicle.maxRangeKm)
+        routeFix = null
+    }
+
+    // Voz: el resultado se locuta una vez por destino (y otra vez si el usuario cambia la autonomía).
+    var tts by remember { mutableStateOf<TextToSpeech?>(null) }
+    DisposableEffect(Unit) {
+        var engine: TextToSpeech? = null
+        engine = TextToSpeech(context) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                engine?.language = Locale("es", "ES")
+                tts = engine
+            }
+        }
+        onDispose {
+            engine?.shutdown()
+            tts = null
+        }
+    }
+    LaunchedEffect(assessment, tts, voiceEnabled) {
+        val dest = activeDestinationLatLng ?: return@LaunchedEffect
+        val current = assessment ?: return@LaunchedEffect
+        if (announcedFor == dest) return@LaunchedEffect
+        if (voiceEnabled && tts == null) return@LaunchedEffect // se espera a que el motor de voz esté listo
+        announcedFor = dest
+        if (voiceEnabled) {
+            tts?.speak(TripAdvisor.message(current, spoken = true), TextToSpeech.QUEUE_FLUSH, null, "trip_assessment")
+        }
+    }
+
+    // Posición en vivo mientras hay una ruta activa (como un navegador). Solo con la app abierta.
+    DisposableEffect(activeDestinationLatLng != null, hasLocationPermission) {
+        if (activeDestinationLatLng == null || !hasLocationPermission) {
+            return@DisposableEffect onDispose { }
+        }
+        odometer.reset()
+        offRouteDetector.reset()
+        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 3000L)
+            .setMinUpdateDistanceMeters(10f)
+            .build()
+        val callback = object : LocationCallback() {
+            override fun onLocationResult(result: LocationResult) {
+                val loc = result.lastLocation ?: return
+                if (loc.hasAccuracy() && loc.accuracy > 50f) return
+                liveLocation = LatLng(loc.latitude, loc.longitude)
+            }
+        }
+        fusedLocationClient.requestLocationUpdates(request, callback, Looper.getMainLooper())
+        onDispose { fusedLocationClient.removeLocationUpdates(callback) }
+    }
+
+    // Cada posición: avanza el cuentakilómetros (baja la autonomía), se sitúa sobre la ruta (baja la
+    // distancia al destino) y, si se ha salido de ella varias lecturas seguidas, se recalcula la ruta.
+    LaunchedEffect(liveLocation) {
+        val loc = liveLocation ?: return@LaunchedEffect
+        val dest = activeDestinationLatLng ?: return@LaunchedEffect
+
+        val step = odometer.add(loc.latitude, loc.longitude)
+        if (step > 0.0) {
+            tripState = alertStateMachine.updateProgress((tripState?.distanceDrivenKm ?: 0.0) + step)
+        }
+
+        // Solo se sigue la ruta cuando la de este origen/destino ya está calculada.
+        if (resolvedRouteFor != (currentDeviceLocation to dest)) return@LaunchedEffect
+        val fix = RouteProgress.locate(routePolylinePoints, loc.latitude, loc.longitude) ?: return@LaunchedEffect
+        routeFix = routePolylinePoints to fix
+
+        val canReroute = realRoutePoints.size >= 2 // con la línea recta de respaldo no tiene sentido recalcular
+        val now = System.currentTimeMillis()
+        if (offRouteDetector.update(fix.offRouteKm) && canReroute && now - lastRerouteAtMs > 30_000L) {
+            lastRerouteAtMs = now
+            // Nuevo origen = posición actual: se recalcula la ruta y se vuelven a pedir las gasolineras.
+            currentDeviceLocation = loc
         }
     }
 
@@ -349,22 +508,40 @@ fun MainAppScreen(
                 }
             }
 
+            if (selectedTab <= 1) {
+                dataWarning?.let { NoticeBanner(text = it) }
+                assessment?.let { a ->
+                    NoticeBanner(
+                        text = "🏁 ${a.routeRemainingKm.toInt()} km al destino · ⛽ ${a.remainingRangeKm.toInt()} km de autonomía\n" +
+                            TripAdvisor.message(a),
+                        actionLabel = if (voiceEnabled) "🔊" else "🔇",
+                        onAction = { voiceEnabled = !voiceEnabled }
+                    )
+                }
+                val dest = activeDestinationLatLng
+                if (dest != null && resolvedRouteFor == (currentDeviceLocation to dest) && realRoutePoints.size < 2) {
+                    NoticeBanner(text = "⚠️ No se pudo calcular la ruta por carretera: se usa una línea recta y los resultados no son fiables")
+                }
+            }
+
             Box(modifier = Modifier.weight(1f)) {
                 when (selectedTab) {
                     0 -> MapHomeScreen(
                         vehicle = vehicle,
                         scores = cheapestSegmentStations,
+                        routeTotalKm = routeTotalKm,
                         tripAlertState = tripState,
                         meta = meta,
                         mapsApiKey = mapsApiKey,
                         activeDestinationName = activeDestinationName,
                         activeDestinationLatLng = activeDestinationLatLng,
                         baseRoutePoints = realRoutePoints,
-                        userLocation = currentDeviceLocation,
+                        userLocation = liveLocation ?: currentDeviceLocation,
                         hasLocationPermission = hasLocationPermission,
                         nearbyRadiusKm = nearbyRadiusKm,
                         onConfirmAutonomy = { km ->
                             tripState = alertStateMachine.updateAutonomy(km)
+                            announcedFor = null
                         },
                         onSelectDestinationRoute = { destinationName, latLng ->
                             if (destinationName.isBlank() || latLng == null) {
@@ -375,7 +552,7 @@ fun MainAppScreen(
                                 activeDestinationName = destinationName
                                 activeDestinationLatLng = latLng
                                 activeSearchQuery = destinationName
-                                tripState = alertStateMachine.startTrip(35.0, vehicle.maxRangeKm)
+                                tripState = alertStateMachine.startTrip(35.0, tripState?.effectiveRemainingKm ?: vehicle.maxRangeKm)
                             }
                             selectedTab = 0
                         }
@@ -383,6 +560,7 @@ fun MainAppScreen(
                     1 -> RoutePlannerScreen(
                         vehicle = vehicle,
                         scores = cheapestSegmentStations,
+                        routeTotalKm = routeTotalKm,
                         meta = meta,
                         tripAlertState = tripState,
                         initialSearchQuery = activeSearchQuery.ifBlank { activeDestinationName ?: "" },
@@ -390,6 +568,7 @@ fun MainAppScreen(
                         onUserPrefsChanged = { userPrefs = it },
                         onConfirmAutonomy = { km ->
                             tripState = alertStateMachine.updateAutonomy(km)
+                            announcedFor = null
                         },
                         onDismissAlert = {
                             tripState = alertStateMachine.suppressAlert()
@@ -406,7 +585,7 @@ fun MainAppScreen(
                                 activeDestinationLatLng = latLng
                                 activeSearchQuery = city.name
                                 selectedDestinationCity = city
-                                tripState = alertStateMachine.startTrip(35.0, vehicle.maxRangeKm)
+                                tripState = alertStateMachine.startTrip(35.0, tripState?.effectiveRemainingKm ?: vehicle.maxRangeKm)
                             }
                         }
                     )
