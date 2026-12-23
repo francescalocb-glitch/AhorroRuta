@@ -149,4 +149,26 @@ class ScoreEngineTest {
         assertEquals("1", selectedTop2[0].station.id) // 1.30 €/L
         assertEquals("2", selectedTop2[1].station.id) // 1.35 €/L
     }
+
+    @Test
+    fun testOfertaSeIncluyeAunqueNoSeaDeLasMasBaratas() {
+        val vehicle = Vehicle(
+            fuel = FuelType.GASOLINE_95,
+            loyaltyDiscounts = listOf(LoyaltyDiscount("shell", emptyList(), discountEurL = 0.02))
+        )
+        val candidates = listOf("a" to 1.30, "b" to 1.35, "shell" to 1.60).map { pair ->
+            val brand = pair.first
+            val price = pair.second
+            ScoreEngine.Candidate(
+                station = GasStation(brand, brand, brand, brand, "Addr", 0.0, 0.0, mapOf(FuelType.GASOLINE_95 to price)),
+                leg = StationLeg.EN_ROUTE,
+                detourKm = 0.5,
+                distanceAlongRouteKm = 10.0
+            )
+        }
+        val engine = ScoreEngine()
+        val selected = engine.selectTop2CheapestPerSegment(engine.calculateScores(candidates, vehicle), candidates)
+
+        assertEquals(3, selected.size)
+    }
 }

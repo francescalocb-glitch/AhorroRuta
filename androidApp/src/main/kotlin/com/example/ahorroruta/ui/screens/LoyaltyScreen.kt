@@ -60,14 +60,16 @@ fun LoyaltyScreen(
 
                     OutlinedTextField(
                         value = newDiscountText,
-                        onValueChange = { newDiscountText = it },
-                        label = { Text("Descuento (€/L, ej. 0.36 o 0.05)") },
+                        onValueChange = { newValue: String ->
+                            newDiscountText = newValue.filter { it.isDigit() || it == '.' || it == ',' }
+                        },
+                        label = { Text("Descuento (€/L, ej. 0.36 o 0,36)") },
                         modifier = Modifier.fillMaxWidth()
                     )
 
                     Button(
                         onClick = {
-                            val discountVal = newDiscountText.toDoubleOrNull() ?: 0.0
+                            val discountVal = newDiscountText.replace(',', '.').toDoubleOrNull() ?: 0.0
                             if (newBrandSlug.isNotBlank() && discountVal > 0.0) {
                                 val newRule = LoyaltyDiscount(
                                     brandSlug = newBrandSlug.trim().lowercase(),
